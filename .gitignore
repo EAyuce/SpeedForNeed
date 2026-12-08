@@ -1,0 +1,9 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Logs & local recordings
+*.log
+*.mp4
+.DS_Store
+Thumbs.db

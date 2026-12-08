@@ -1,0 +1,146 @@
+export type ThemeId = 'night-neon' | 'sunset-coast' | 'day-gp' | 'arctic-twilight';
+
+export type TrackId =
+  | 'neon-ring'
+  | 'apex-gp'
+  | 'monoposto-gp'
+  | 'monza'
+  | 'monaco'
+  | 'interlagos'
+  | 'nurburgring';
+
+export type RacePhase = 'lobby' | 'countdown' | 'racing' | 'finished';
+
+export interface CarColorPreset {
+  id: string;
+  name: string;
+  hex: string;
+  accent: string;
+}
+
+export const CAR_COLORS: CarColorPreset[] = [
+  { id: 'crimson', name: 'Kızıl Alev', hex: '#ff2442', accent: '#ff9040' },
+  { id: 'cyber-blue', name: 'Elektrik Mavi', hex: '#00a8ff', accent: '#00f5d4' },
+  { id: 'emerald', name: 'Zümrüt Neon', hex: '#00e676', accent: '#b9f6ca' },
+  { id: 'solar', name: 'Altın Sarısı', hex: '#ffca28', accent: '#fff176' },
+  { id: 'violet', name: 'Siber Mor', hex: '#b347ff', accent: '#ff47da' },
+  { id: 'tangerine', name: 'Turuncu GT', hex: '#ff6d00', accent: '#ffd180' },
+  { id: 'pearl', name: 'İnci Beyazı', hex: '#edf2f4', accent: '#00d4ff' },
+];
+
+export interface RaceConfig {
+  theme: ThemeId;
+  trackId: TrackId;
+  totalLaps: number;
+}
+
+export interface CarKinematics {
+  x: number;
+  z: number;
+  yaw: number;
+  vx: number;
+  vz: number;
+  omega: number;
+  speed: number;
+  steerAngle: number;
+  wheelSpin: number;
+  isBraking: boolean;
+  isHarvesting: boolean;
+  isUndersteering: boolean; // True when centrifugal force exceeds tire lateral grip!
+  isDrifting: boolean;
+  isNitro: boolean; // True when F1 ERS battery deployment (Shift) is active
+  nitroAmount: number; // ERS battery charge percentage (0..100 -> 0..4.0 MJ)
+  longG: number; // Longitudinal G-force (+accel / -braking)
+  latG: number;  // Lateral centrifugal G-force in corners
+}
+
+export interface PlayerState extends CarKinematics {
+  id: string;
+  name: string;
+  color: string;
+  isHost: boolean;
+  isBot: boolean;
+  ready: boolean;
+  gridIndex: number;
+  lap: number;
+  checkpoint: number;
+  totalProgress: number;
+  finished: boolean;
+  finishTimeMs: number | null;
+  rank: number;
+}
+
+export interface ClientStatePayload extends CarKinematics {
+  lap: number;
+  checkpoint: number;
+  totalProgress: number;
+  finished: boolean;
+  finishTimeMs: number | null;
+}
+
+export interface CollisionSparkEvent {
+  x: number;
+  z: number;
+  intensity: number;
+}
+
+export interface CarImpulseEvent {
+  sourceId?: string;
+  targetId: string;
+  dvx: number;
+  dvz: number;
+  dOmega: number;
+  pushX: number;
+  pushZ: number;
+  contactX: number;
+  contactZ: number;
+  intensity: number;
+}
+
+export type ClientToServerMessage =
+  | { type: 'join'; name: string; color: string }
+  | { type: 'update_profile'; name: string; color: string }
+  | { type: 'set_ready'; ready: boolean }
+  | { type: 'update_config'; config: Partial<RaceConfig> }
+  | { type: 'add_bot' }
+  | { type: 'remove_bot' }
+  | { type: 'start_race' }
+  | { type: 'return_lobby' }
+  | { type: 'claim_host' }
+  | { type: 'state_update'; state: ClientStatePayload }
+  | { type: 'collision_impact'; event: CollisionSparkEvent }
+  | { type: 'car_impulse'; event: CarImpulseEvent };
+
+export type ServerToClientMessage =
+  | {
+      type: 'welcome';
+      playerId: string;
+      lanUrls: string[];
+      config: RaceConfig;
+      phase: RacePhase;
+      players: PlayerState[];
+    }
+  | {
+      type: 'lobby_update';
+      config: RaceConfig;
+      phase: RacePhase;
+      players: PlayerState[];
+      countdownValue?: number;
+      raceStartTime?: number;
+    }
+  | {
+      type: 'world_snapshot';
+      serverTime: number;
+      phase: RacePhase;
+      countdownValue: number;
+      elapsedMs: number;
+      players: PlayerState[];
+    }
+  | {
+      type: 'collision_spark';
+      event: CollisionSparkEvent;
+    }
+  | {
+      type: 'apply_impulse';
+      event: CarImpulseEvent;
+    };

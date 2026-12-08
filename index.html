@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VibeCodingNFS — LAN Çok Oyunculu 3D Araba Yarışı</title>
+    <link rel="stylesheet" href="/client/src/style.css" />
+  </head>
+  <body>
+    <canvas id="game-canvas"></canvas>
+
+    <!-- LOBBY OVERLAY -->
+    <div id="lobby-overlay" class="overlay">
+      <div class="lobby-card">
+        <header class="lobby-header">
+          <div>
+            <span class="badge-cg">BİLGİSAYAR GRAFİĞİ · WEBGL2 / GLSL / SAT</span>
+            <h1 class="title">VIBECODING <span class="accent">NFS</span></h1>
+          </div>
+          <div id="conn-pill" class="conn-pill disconnected">
+            <span class="dot"></span>
+            <span id="conn-text">Sunucuya bağlanıyor...</span>
+          </div>
+        </header>
+
+        <div class="lobby-grid">
+          <!-- Left Column: Driver Profile + Theme & Track Selection -->
+          <div class="lobby-col">
+            <section class="panel">
+              <h2>Sürücü Profili</h2>
+              <div class="form-row">
+                <label for="player-name-input">Oyuncu Adı</label>
+                <input id="player-name-input" type="text" maxlength="16" placeholder="Adını yaz..." />
+              </div>
+              <div class="form-row">
+                <label>Araba Rengi</label>
+                <div id="color-picker" class="color-picker"></div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2>Yarış Teması <span class="hint-small">(Canlı Önizleme)</span></h2>
+                <div class="bot-controls">
+                  <span id="host-only-badge" class="host-badge">Host Kontrolü</span>
+                  <button id="btn-claim-host" class="btn-mini hidden">👑 Hostu Al</button>
+                </div>
+              </div>
+              <div id="theme-grid" class="theme-grid"></div>
+            </section>
+
+            <section class="panel">
+              <h2>Pist ve Tur Ayarı</h2>
+              <div id="track-grid" class="track-grid"></div>
+              <div class="lap-row">
+                <span>Tur Sayısı:</span>
+                <div class="lap-buttons" id="lap-buttons">
+                  <button data-laps="1" class="lap-btn">1</button>
+                  <button data-laps="2" class="lap-btn">2</button>
+                  <button data-laps="3" class="lap-btn active">3</button>
+                  <button data-laps="5" class="lap-btn">5</button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Right Column: LAN Info + Connected Players + Actions -->
+          <div class="lobby-col">
+            <section class="panel lan-panel">
+              <h2>LAN Bağlantı Adresi</h2>
+              <p class="lan-desc">
+                Aynı Wi-Fi veya yerel ağdaki arkadaşların tarayıcıdan bu adresi açarak doğrudan lobiye katılabilir:
+              </p>
+              <div id="lan-url-list" class="lan-url-list"></div>
+            </section>
+
+            <section class="panel players-panel">
+              <div class="panel-head">
+                <h2>Yarışçılar (<span id="player-count">0</span>/8)</h2>
+                <div id="bot-controls" class="bot-controls">
+                  <button id="btn-add-bot" class="btn-mini">+ AI Bot</button>
+                  <button id="btn-remove-bot" class="btn-mini secondary">- Bot</button>
+                </div>
+              </div>
+              <ul id="player-list" class="player-list"></ul>
+            </section>
+
+            <section class="panel controls-summary">
+              <div class="keys-row">
+                <span><kbd>W</kbd><kbd>A</kbd><kbd>D</kbd> Gaz & Yön</span>
+                <span><kbd>Space</kbd> Fren (ERS Şarj)</span>
+                <span><kbd>S</kbd> Fren / Geri</span>
+                <span><kbd>Shift</kbd> F1 ERS (+120 kW)</span>
+                <span><kbd>C</kbd> Kamera</span>
+                <span><kbd>L</kbd> Yarış Çizgisi</span>
+                <span><kbd>B</kbd> OBB/SAT</span>
+                <span><kbd>R</kbd> Piste Dön</span>
+              </div>
+            </section>
+
+            <div class="lobby-actions">
+              <button id="btn-ready" class="btn-secondary">Hazırım</button>
+              <button id="btn-start" class="btn-primary">Yarışı Başlat</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- COUNTDOWN BANNER -->
+    <div id="countdown-banner" class="countdown-banner hidden">
+      <div id="countdown-text" class="countdown-text">3</div>
+    </div>
+
+    <!-- RACE HUD -->
+    <div id="race-hud" class="race-hud hidden">
+      <!-- Top Left: Position, Lap & Timer -->
+      <div class="hud-top-left">
+        <div class="hud-card stat-rank">
+          <span class="label">SIRA</span>
+          <span id="hud-rank" class="val">1<small>/1</small></span>
+        </div>
+        <div class="hud-card">
+          <span class="label">TUR</span>
+          <span id="hud-lap" class="val">1 / 3</span>
+        </div>
+        <div class="hud-card">
+          <span class="label">SÜRE</span>
+          <span id="hud-time" class="val mono">00:00.0</span>
+        </div>
+      </div>
+
+      <!-- Top Right: Live Leaderboard + Quick Toggles -->
+      <div class="hud-top-right">
+        <div class="hud-card leaderboard-card">
+          <div class="lb-title">CANLI SIRALAMA</div>
+          <ol id="hud-leaderboard" class="leaderboard-list"></ol>
+        </div>
+        <div class="hud-pills">
+          <button id="btn-cam" class="hud-pill" title="Kamera Değiştir (C)">📷 Takip</button>
+          <button id="btn-line" class="hud-pill active" title="Dinamik Yarış Çizgisi (L)">🛣 Çizgi: Açık</button>
+          <button id="btn-obb" class="hud-pill" title="SAT/OBB Çarpışma Kutuları (B)">🧊 OBB: Kapalı</button>
+          <button id="btn-mute" class="hud-pill" title="Ses Aç/Kapat (M)">🔊 Ses</button>
+          <button id="btn-hud-lobby" class="hud-pill danger hidden" title="Lobiye Dön">↩ Lobi</button>
+        </div>
+      </div>
+
+      <!-- Center Toast (Lap / Drift / Collision / Finish) -->
+      <div id="hud-toast" class="hud-toast hidden"></div>
+
+      <!-- Spectate Control Bar (Shown after finishing while others race) -->
+      <div id="spectate-bar" class="spectate-bar hidden">
+        <button id="btn-spec-prev" class="spec-btn" title="Önceki Yarışçı (Q / Sol Ok)">◀ Önceki</button>
+        <div class="spec-info">
+          <span class="spec-badge">👁 İZLENİYOR</span>
+          <strong id="spec-target-name">—</strong>
+          <span id="spec-target-meta" class="spec-meta"></span>
+        </div>
+        <button id="btn-spec-next" class="spec-btn" title="Sonraki Yarışçı (E / Sağ Ok)">Sonraki ▶</button>
+        <button id="btn-spec-results" class="spec-btn accent" title="Sonuç Tablosu">🏆 Tablo</button>
+      </div>
+
+      <!-- Bottom Left: Orthographic Mini-Map Frame -->
+      <div id="minimap-frame" class="minimap-frame">
+        <span class="minimap-label">MİNİ-HARİTA (ORTOGRAFİK)</span>
+      </div>
+
+      <!-- Bottom Right: F1 Telemetry Speedometer + ERS Battery Bar -->
+      <div class="hud-bottom-right">
+        <div class="speedo-card">
+          <div class="speedo-main">
+            <div class="gear-box">
+              <span class="gear-label">VİTES</span>
+              <span id="hud-gear" class="gear-val">N</span>
+            </div>
+            <div class="speed-col">
+              <div class="speed-row">
+                <span id="hud-speed" class="speed-num">0</span>
+                <span class="speed-unit">KM/H</span>
+              </div>
+              <span id="hud-gforce" class="gforce-val">0.0 G</span>
+            </div>
+          </div>
+          <div class="bar-group">
+            <div class="bar-label">
+              <span>F1 ERS <kbd>Shift</kbd></span>
+              <span id="hud-nitro-pct">4.0 MJ · 100%</span>
+            </div>
+            <div class="bar-track">
+              <div id="hud-nitro-fill" class="bar-fill nitro"></div>
+            </div>
+          </div>
+          <div class="status-tags">
+            <span id="tag-harvest" class="status-tag harvest">ERS ŞARJ</span>
+            <span id="tag-nitro" class="status-tag">ERS +120kW</span>
+            <span id="tag-understeer" class="status-tag warn">MERKEZKAÇ!</span>
+            <span id="tag-collision" class="status-tag warn">ÇARPIŞMA</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- FINISH RESULTS MODAL -->
+    <div id="finish-overlay" class="overlay hidden">
+      <div class="finish-card">
+        <span class="badge-cg">YARIŞ TAMAMLANDI</span>
+        <h2>SONUÇ TABLOSU</h2>
+        <ol id="finish-list" class="finish-list"></ol>
+        <div class="finish-actions">
+          <button id="btn-close-finish" class="btn-secondary hidden">👁 İzlemeye Devam Et</button>
+          <button id="btn-return-lobby" class="btn-primary">Lobiye Dön ve Yeni Yarış Kur</button>
+          <span id="waiting-host-msg" class="hint-small hidden">Host'un lobiye dönmesi bekleniyor...</span>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/client/src/main.ts"></script>
+  </body>
+</html>
