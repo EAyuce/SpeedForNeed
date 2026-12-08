@@ -2,16 +2,25 @@ import * as THREE from 'three';
 import { THEMES, type ThemePalette } from '../../../shared/themes';
 import type { CarKinematics, ThemeId, TrackId } from '../../../shared/types';
 import { getTrackData, type TrackData } from '../../../shared/track';
+import { CAR_SCALE } from '../../../shared/physicsCollision';
 import { createSkyDomeMaterial, updateSkyDomeTheme } from './shaders';
 import { TrackSceneBuilder } from './trackMesh';
 import { CarVisual } from './carMesh';
 import { ParticleSystem } from './particles';
 
-export type CameraMode = 'chase' | 'hood' | 'overhead';
+export type CameraMode = 'chase' | 'cockpit' | 'hood' | 'overhead';
 
 export const CAMERA_MODE_LABELS: Record<CameraMode, string> = {
   chase: 'Takip Kamerası',
+  cockpit: 'Araç İçi Kamera',
   hood: 'Kaput Kamerası',
+  overhead: 'Kuşbakışı',
+};
+
+export const CAMERA_MODE_SHORT_LABELS: Record<CameraMode, string> = {
+  chase: 'Takip',
+  cockpit: 'Araç İçi',
+  hood: 'Kaput',
   overhead: 'Kuşbakışı',
 };
 
@@ -39,6 +48,9 @@ export class GameRenderer {
   private lobbyOrbitAngle = 0;
   private smoothCamPos = new THREE.Vector3(0, 12, -25);
   private smoothCamLook = new THREE.Vector3(0, 2, 0);
+  private readonly cockpitEye = new THREE.Vector3();
+  private readonly cockpitLook = new THREE.Vector3();
+  private readonly cockpitUp = new THREE.Vector3(0, 1, 0);
 
   constructor(canvas: HTMLCanvasElement, initialTheme: ThemeId, initialTrack: TrackId) {
     this.currentTheme = THEMES[initialTheme];
@@ -63,8 +75,8 @@ export class GameRenderer {
       this.currentTheme.fogFar
     );
 
-    // Main Perspective Camera (sees Layer 0 — extended far plane for 1.5km real F1 straights!)
-    this.camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.3, 2600);
+    // Main Perspective Camera (sees Layer 0 — close near plane for cockpit & extended far plane for 1.5km F1 straights!)
+    this.camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.15, 2600);
     this.camera.layers.set(0);
 
     // Secondary Orthographic Mini-Map Camera (sees Layer 1 — crisp GPU mini-map!)
@@ -196,7 +208,7 @@ export class GameRenderer {
   }
 
   public cycleCameraMode(): CameraMode {
-    const order: CameraMode[] = ['chase', 'hood', 'overhead'];
+    const order: CameraMode[] = ['chase', 'cockpit', 'hood', 'overhead'];
     this.cameraMode = order[(order.indexOf(this.cameraMode) + 1) % order.length];
     return this.cameraMode;
   }
@@ -224,7 +236,8 @@ export class GameRenderer {
     timeSec: number,
     localCar: CarKinematics | null,
     isLobby: boolean,
-    showMinimap: boolean
+    showMinimap: boolean,
+    cameraTargetId: string | null = null
   ): void {
     this.skyMat.uniforms.uTime.value = timeSec;
     this.particles.update(dt);
@@ -233,6 +246,11 @@ export class GameRenderer {
       !isLobby && this.showRacingLine
     );
 
+    const activeCockpitId = !isLobby && this.cameraMode === 'cockpit' ? cameraTargetId : null;
+    for (const [id, car] of this.cars.entries()) {
+      car.setCockpitView(id === activeCockpitId);
+    }
+
     if (isLobby || !localCar) {
       // Smooth cinematic orbit around the start gantry in lobby
       this.lobbyOrbitAngle += dt * 0.22;
@@ -240,6 +258,7 @@ export class GameRenderer {
       const radius = 38;
       this.camera.fov = 58;
       this.camera.updateProjectionMatrix();
+      this.camera.up.set(0, 1, 0);
       this.camera.position.set(
         start.x + Math.cos(this.lobbyOrbitAngle) * radius,
         16 + Math.sin(this.lobbyOrbitAngle * 0.7) * 3,
@@ -249,7 +268,8 @@ export class GameRenderer {
       this.skyMesh.position.copy(this.camera.position);
       this.updateDirectionalShadowAnchor(start.x, start.z);
     } else {
-      this.updateRaceCamera(dt, localCar);
+      const cockpitVisual = activeCockpitId ? (this.cars.get(activeCockpitId) ?? null) : null;
+      this.updateRaceCamera(dt, localCar, cockpitVisual);
       this.skyMesh.position.copy(this.camera.position);
       this.updateDirectionalShadowAnchor(localCar.x, localCar.z);
     }
@@ -285,7 +305,7 @@ export class GameRenderer {
     this.dirLight.target.updateMatrixWorld();
   }
 
-  private updateRaceCamera(dt: number, car: CarKinematics): void {
+  private updateRaceCamera(dt: number, car: CarKinematics, cockpitVisual: CarVisual | null): void {
     const fwdX = Math.sin(car.yaw);
     const fwdZ = Math.cos(car.yaw);
 
@@ -294,19 +314,32 @@ export class GameRenderer {
     const targetFov =
       this.cameraMode === 'overhead'
         ? 54
-        : 62 + speedRatio * 15 + (car.isNitro ? 5 : 0);
+        : this.cameraMode === 'cockpit'
+          ? 68 + speedRatio * 10 + (car.isNitro ? 4 : 0)
+          : 62 + speedRatio * 15 + (car.isNitro ? 5 : 0);
     this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 6);
     this.camera.updateProjectionMatrix();
 
     let desiredPos: THREE.Vector3;
     let desiredLook: THREE.Vector3;
+    let shakeScale = 1.0;
 
-    if (this.cameraMode === 'hood') {
-      desiredPos = new THREE.Vector3(car.x + fwdX * 0.65, 1.55, car.z + fwdZ * 0.65);
-      desiredLook = new THREE.Vector3(car.x + fwdX * 28, 1.2, car.z + fwdZ * 28);
+    if (this.cameraMode === 'cockpit' && cockpitVisual) {
+      cockpitVisual.getCockpitCameraPose(this.cockpitEye, this.cockpitLook, this.cockpitUp);
+      this.smoothCamPos.copy(this.cockpitEye);
+      this.smoothCamLook.copy(this.cockpitLook);
+      this.camera.up.copy(this.cockpitUp);
+      shakeScale = 0.25;
+    } else if (this.cameraMode === 'hood') {
+      this.camera.up.set(0, 1, 0);
+      const hoodZ = 0.92 * CAR_SCALE;
+      const hoodY = 1.32 * CAR_SCALE;
+      desiredPos = new THREE.Vector3(car.x + fwdX * hoodZ, hoodY, car.z + fwdZ * hoodZ);
+      desiredLook = new THREE.Vector3(car.x + fwdX * 28, 1.05 * CAR_SCALE, car.z + fwdZ * 28);
       this.smoothCamPos.copy(desiredPos);
       this.smoothCamLook.copy(desiredLook);
     } else if (this.cameraMode === 'overhead') {
+      this.camera.up.set(0, 1, 0);
       desiredPos = new THREE.Vector3(car.x - fwdX * 14, 34, car.z - fwdZ * 14);
       desiredLook = new THREE.Vector3(car.x + fwdX * 10, 0, car.z + fwdZ * 10);
       const t = 1 - Math.exp(-dt * 8);
@@ -314,9 +347,10 @@ export class GameRenderer {
       this.smoothCamLook.lerp(desiredLook, t);
     } else {
       // Dynamic Chase Camera
-      const backDist = 9.2 + speedRatio * 1.8 + (car.isNitro ? 1.1 : 0);
-      desiredPos = new THREE.Vector3(car.x - fwdX * backDist, 4.1 + speedRatio * 0.4, car.z - fwdZ * backDist);
-      desiredLook = new THREE.Vector3(car.x + fwdX * 10, 1.35, car.z + fwdZ * 10);
+      this.camera.up.set(0, 1, 0);
+      const backDist = 9.4 + speedRatio * 1.8 + (car.isNitro ? 1.1 : 0);
+      desiredPos = new THREE.Vector3(car.x - fwdX * backDist, 4.25 + speedRatio * 0.4, car.z - fwdZ * backDist);
+      desiredLook = new THREE.Vector3(car.x + fwdX * 10, 1.45, car.z + fwdZ * 10);
       const tPos = 1 - Math.exp(-dt * 8.5);
       const tLook = 1 - Math.exp(-dt * 12);
       this.smoothCamPos.lerp(desiredPos, tPos);
@@ -327,8 +361,8 @@ export class GameRenderer {
     let shakeX = 0;
     let shakeY = 0;
     if (this.shakeIntensity > 0.01) {
-      shakeX = (Math.random() - 0.5) * this.shakeIntensity * 0.9;
-      shakeY = (Math.random() - 0.5) * this.shakeIntensity * 0.7;
+      shakeX = (Math.random() - 0.5) * this.shakeIntensity * 0.9 * shakeScale;
+      shakeY = (Math.random() - 0.5) * this.shakeIntensity * 0.7 * shakeScale;
       this.shakeIntensity *= Math.exp(-dt * 9);
     } else {
       this.shakeIntensity = 0;

@@ -17,6 +17,7 @@ import {
   CAR_HALF_L,
   CAR_HALF_W,
   CAR_INV_INERTIA,
+  CAR_WHEEL_RADIUS,
   solveCarCarCollision,
   solveTrackBarrierCollision,
 } from '../../../shared/physicsCollision';
@@ -512,7 +513,7 @@ export class LocalCarPhysics {
     s.x = finalPos.x;
     s.z = finalPos.z;
     s.speed = s.vx * fwd.x + s.vz * fwd.z;
-    s.wheelSpin += (s.speed * dt) / 0.38;
+    s.wheelSpin += (s.speed * dt) / CAR_WHEEL_RADIUS;
 
     // 10. Sequential Checkpoint & Lap Progression
     if (!this.finished) {

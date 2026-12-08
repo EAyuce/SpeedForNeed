@@ -8,6 +8,7 @@ import type {
   RacePhase,
   ServerToClientMessage,
 } from '../../../shared/types';
+import { CAR_WHEEL_RADIUS } from '../../../shared/physicsCollision';
 
 export interface RemoteCarInterpolated {
   target: PlayerState;
@@ -227,7 +228,7 @@ export class LanClient {
       d.omega = t.omega ?? 0;
       d.speed = t.speed;
       d.steerAngle += (t.steerAngle - d.steerAngle) * alpha;
-      d.wheelSpin += (t.speed * dt) / 0.38;
+      d.wheelSpin += (t.speed * dt) / CAR_WHEEL_RADIUS;
       d.isBraking = t.isBraking;
       d.isHarvesting = t.isHarvesting ?? false;
       d.isUndersteering = t.isUndersteering ?? false;

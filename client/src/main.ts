@@ -7,7 +7,12 @@ import {
 import { THEME_LIST } from '../../shared/themes';
 import { getTrackData, TRACK_LIST } from '../../shared/track';
 import { computeF1Gear, F1_SPECS } from '../../shared/vehicleSpecs';
-import { CAMERA_MODE_LABELS, GameRenderer } from './graphics/renderer';
+import { CAR_SCALE } from '../../shared/physicsCollision';
+import {
+  CAMERA_MODE_LABELS,
+  CAMERA_MODE_SHORT_LABELS,
+  GameRenderer,
+} from './graphics/renderer';
 import { LocalCarPhysics, type ControlInput } from './physics/carPhysics';
 import { LanClient } from './network/lanClient';
 import { SoundEngine } from './audio/soundEngine';
@@ -121,7 +126,7 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'KeyC' && phase !== 'lobby') {
     const mode = renderer.cycleCameraMode();
-    btnCam.textContent = `📷 ${CAMERA_MODE_LABELS[mode].split(' ')[0]}`;
+    btnCam.textContent = `📷 ${CAMERA_MODE_SHORT_LABELS[mode]}`;
     showToast(`Kamera: ${CAMERA_MODE_LABELS[mode]}`);
   } else if (e.code === 'KeyL' && phase !== 'lobby') {
     const on = renderer.toggleRacingLine();
@@ -494,7 +499,8 @@ function initStaticLobbyControls(): void {
 
   btnCam.addEventListener('click', () => {
     const mode = renderer.cycleCameraMode();
-    btnCam.textContent = `📷 ${CAMERA_MODE_LABELS[mode].split(' ')[0]}`;
+    btnCam.textContent = `📷 ${CAMERA_MODE_SHORT_LABELS[mode]}`;
+    showToast(`Kamera: ${CAMERA_MODE_LABELS[mode]}`);
   });
 
   btnLine.addEventListener('click', () => {
@@ -781,9 +787,10 @@ function gameLoop(nowMs: number): void {
     const fwdZ = Math.cos(s.yaw);
 
     if (s.isNitro) {
+      const exhaustBack = 2.4 * CAR_SCALE;
       renderer.particles.emitNitroTrail(
-        s.x - fwdX * 2.4,
-        s.z - fwdZ * 2.4,
+        s.x - fwdX * exhaustBack,
+        s.z - fwdZ * exhaustBack,
         -fwdX,
         -fwdZ
       );
@@ -864,22 +871,29 @@ function gameLoop(nowMs: number): void {
     if (r.isNitro && phase === 'racing') {
       const fx = Math.sin(r.yaw);
       const fz = Math.cos(r.yaw);
-      renderer.particles.emitNitroTrail(r.x - fx * 2.4, r.z - fz * 2.4, -fx, -fz);
+      const exhaustBack = 2.4 * CAR_SCALE;
+      renderer.particles.emitNitroTrail(r.x - fx * exhaustBack, r.z - fz * exhaustBack, -fx, -fz);
     }
   }
   renderer.pruneCars(activeIds);
 
+  const spectatedForCam = phase === 'lobby' ? null : resolveSpectatedCar(remoteCars);
   const cameraTarget =
     phase === 'lobby'
       ? null
-      : (resolveSpectatedCar(remoteCars) ?? physics.state);
+      : (spectatedForCam ?? physics.state);
+  const cameraTargetId =
+    phase === 'lobby'
+      ? null
+      : (spectatedForCam?.id ?? myId);
 
   renderer.renderFrame(
     rawDt,
     timeSec,
     cameraTarget,
     phase === 'lobby',
-    phase !== 'lobby'
+    phase !== 'lobby',
+    cameraTargetId
   );
 }
 

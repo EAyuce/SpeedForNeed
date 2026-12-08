@@ -14,8 +14,10 @@ import {
 } from './mathMatrix';
 import { findClosestPointOnTrack, type ClosestTrackInfo, type TrackData } from './track';
 
-export const CAR_HALF_W = 1.08;
-export const CAR_HALF_L = 2.32;
+export const CAR_SCALE = 1.25;
+export const CAR_HALF_W = 1.08 * CAR_SCALE;
+export const CAR_HALF_L = 2.32 * CAR_SCALE;
+export const CAR_WHEEL_RADIUS = 0.38 * CAR_SCALE;
 export const CAR_MASS = 1250; // kg
 export const CAR_INV_INERTIA: InvInertiaMat3 = createCarInvInertia(
   CAR_MASS,

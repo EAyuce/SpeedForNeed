@@ -20,6 +20,7 @@ import {
 } from '../shared/mathMatrix';
 import {
   buildRigidCarBody,
+  CAR_WHEEL_RADIUS,
   solveCarCarCollision,
   solveTrackBarrierCollision,
 } from '../shared/physicsCollision';
@@ -422,7 +423,7 @@ function stepBots(dt: number, elapsedMs: number): void {
     const finalPose = createPoseMatrix(p.x, p.z, p.yaw);
     const fwd = extractForwardAxis(finalPose);
     p.speed = p.vx * fwd.x + p.vz * fwd.z;
-    p.wheelSpin += (p.speed * dt) / 0.38;
+    p.wheelSpin += (p.speed * dt) / CAR_WHEEL_RADIUS;
 
     botAI.sampleIndex = barrier.trackInfo.sampleIndex;
 
