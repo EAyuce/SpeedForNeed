@@ -39,6 +39,7 @@ export class CarVisual {
   private currentColor: string;
   private isLocal: boolean;
   private isCockpitView = false;
+  private minimapDotBaseY = 24;
 
   constructor(name: string, colorHex: string, isLocal: boolean) {
     this.currentName = name;
@@ -596,13 +597,25 @@ export class CarVisual {
     );
   }
 
-  public setMinimapDotScale(scale: number): void {
+  public setMinimapDotScale(scale: number, maxTrackElevation = 0): void {
     this.minimapDot.scale.set(scale, 1, scale);
+    this.minimapDotBaseY = maxTrackElevation + 24;
   }
 
   public updateFromState(state: CarKinematics, timeSec: number): void {
-    this.root.position.set(state.x, 0, state.z);
+    const carY = state.y ?? 0;
+    this.root.position.set(state.x, carY, state.z);
     this.root.rotation.y = state.yaw;
+    // Keep minimap dot above the elevated minimap track ribbon
+    this.minimapDot.position.y = this.minimapDotBaseY - carY;
+
+    // Align entire vehicle (wheels + chassis + cockpit) to 3D road incline AND lateral road banking!
+    const clampedSlope = Math.max(-0.35, Math.min(0.35, state.slope ?? 0));
+    const targetSlopePitch = -Math.asin(clampedSlope);
+    const clampedBank = Math.max(-0.4, Math.min(0.4, state.bank ?? 0));
+    const targetBankRoll = -clampedBank;
+    this.modelGroup.rotation.x += (targetSlopePitch - this.modelGroup.rotation.x) * 0.24;
+    this.modelGroup.rotation.z += (targetBankRoll - this.modelGroup.rotation.z) * 0.24;
 
     // Update local-space velocity vector arrow using R^T * v from our 3x3 pose matrix
     if (this.velArrow.visible) {

@@ -221,8 +221,11 @@ export class LanClient {
       t.yaw += (t.omega ?? 0) * dt;
 
       d.x += (t.x - d.x) * alpha;
+      d.y = (d.y ?? 0) + ((t.y ?? 0) - (d.y ?? 0)) * alpha;
       d.z += (t.z - d.z) * alpha;
       d.yaw = lerpAngle(d.yaw, t.yaw, alpha);
+      d.slope = (d.slope ?? 0) + ((t.slope ?? 0) - (d.slope ?? 0)) * alpha;
+      d.bank = (d.bank ?? 0) + ((t.bank ?? 0) - (d.bank ?? 0)) * alpha;
       d.vx = t.vx;
       d.vz = t.vz;
       d.omega = t.omega ?? 0;
@@ -232,6 +235,9 @@ export class LanClient {
       d.isBraking = t.isBraking;
       d.isHarvesting = t.isHarvesting ?? false;
       d.isUndersteering = t.isUndersteering ?? false;
+      d.isAquaplaning = t.isAquaplaning ?? false;
+      d.isOffTrack = t.isOffTrack ?? false;
+      d.isScrapingWall = t.isScrapingWall ?? false;
       d.isDrifting = false;
       d.isNitro = t.isNitro;
       d.nitroAmount = t.nitroAmount;

@@ -61,10 +61,15 @@ export interface CarCarResolution {
 
 export interface BarrierResolution {
   hit: boolean;
+  scraping: boolean; // True when car is pressed/rubbing along the barrier face
+  wallSide: number;  // +1 right barrier, -1 left barrier, 0 none
+  penetration: number;
   contactX: number;
   contactZ: number;
   nx: number; // Inward track normal (pushing car back onto track)
   nz: number;
+  tx: number; // Track forward unit tangent along barrier
+  tz: number;
   dvx: number;
   dvz: number;
   dOmega: number;
@@ -310,11 +315,14 @@ export function solveTrackBarrierCollision(
   const centerInfo = findClosestPointOnTrack(track, pos.x, pos.z, hintIndex);
   const corners = getWorldOBBCorners(body.pose, body.halfW, body.halfL);
 
-  // Matches exact inner face of rendered barrier wall:
-  // road (-hw..+hw) + curb (1.4m) + barrier inner edge (1.9 - 0.375 = 1.525m)
-  const wallLimit = track.halfWidth + 1.5;
+  // Per-sample barrier inner face limits (matches variable asphalt width + 1.25m kerb + real-world runoff!)
   let maxPenetration = 0;
   let hitSide = 0; // +1 for right barrier, -1 for left barrier
+  let scraping = false;
+  let scrapeSide = 0;
+  let scrapeX = pos.x;
+  let scrapeZ = pos.z;
+  let maxScrapeExcess = -Infinity;
 
   // Measure exact lateral offset of every transformed OBB corner against the curved spline
   const cornerPenetrations: Array<{
@@ -329,10 +337,19 @@ export function solveTrackBarrierCollision(
 
   for (const c of corners) {
     const cInfo = findClosestPointOnTrack(track, c.x, c.z, centerInfo.sampleIndex);
+    const side = Math.sign(cInfo.lateralOffset) || 1;
+    const wallLimit = side < 0 ? cInfo.wallLimitLeft : cInfo.wallLimitRight;
+    const scrapeZoneLimit = wallLimit - 0.16;
     const absLat = Math.abs(cInfo.lateralOffset);
+    if (absLat > scrapeZoneLimit && absLat - scrapeZoneLimit > maxScrapeExcess) {
+      maxScrapeExcess = absLat - scrapeZoneLimit;
+      scraping = true;
+      scrapeSide = side;
+      scrapeX = c.x;
+      scrapeZ = c.z;
+    }
     if (absLat > wallLimit) {
       const pen = absLat - wallLimit;
-      const side = Math.sign(cInfo.lateralOffset) || 1;
       cornerPenetrations.push({
         corner: c,
         pen,
@@ -352,10 +369,15 @@ export function solveTrackBarrierCollision(
   if (cornerPenetrations.length === 0) {
     return {
       hit: false,
-      contactX: pos.x,
-      contactZ: pos.z,
-      nx: 0,
-      nz: 0,
+      scraping,
+      wallSide: scrapeSide,
+      penetration: 0,
+      contactX: scraping ? scrapeX : pos.x,
+      contactZ: scraping ? scrapeZ : pos.z,
+      nx: scraping ? -centerInfo.nx * scrapeSide : 0,
+      nz: scraping ? -centerInfo.nz * scrapeSide : 0,
+      tx: centerInfo.tx,
+      tz: centerInfo.tz,
       dvx: 0,
       dvz: 0,
       dOmega: 0,
@@ -425,9 +447,9 @@ export function solveTrackBarrierCollision(
     const restitution = impactSpeed > 4.0 ? 0.22 : 0.1;
     const jn = (-(1 + restitution) * vDotN) / denomN;
 
-    // Low Coulomb sliding friction proportional ONLY to normal impulse -> keeps forward speed!
+    // Guardrail sliding friction proportional to normal impulse (scrubs speed on wall impact)
     const vDotT = vp.x * tx + vp.z * tz;
-    const muWall = 0.05;
+    const muWall = 0.26;
     const jtRaw = -vDotT / body.invInertia.invMass;
     const jt = Math.max(-muWall * Math.abs(jn), Math.min(muWall * Math.abs(jn), jtRaw));
 
@@ -444,10 +466,15 @@ export function solveTrackBarrierCollision(
 
   return {
     hit: true,
+    scraping: true,
+    wallSide: hitSide,
+    penetration: maxPenetration,
     contactX,
     contactZ,
     nx,
     nz,
+    tx,
+    tz,
     dvx,
     dvz,
     dOmega,

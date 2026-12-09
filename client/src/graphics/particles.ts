@@ -4,6 +4,7 @@ interface Particle {
   x: number;
   y: number;
   z: number;
+  groundY: number;
   vx: number;
   vy: number;
   vz: number;
@@ -15,13 +16,14 @@ interface Particle {
   gravity: number;
 }
 
-const MAX_PARTICLES = 600;
+const MAX_PARTICLES = 900;
 
 /**
  * Lightweight GPU-friendly Point Cloud Particle System:
  * - Collision sparks (orange-yellow ballistic sparks)
- * - Drift tire smoke (rising translucent puffs)
- * - Nitro plasma trail (cyan-violet stream)
+ * - Wet-track tire water spray rooster-tails (translucent misty droplets)
+ * - Off-track gravel/sand dust plumes
+ * - ERS electric boost plasma trail
  */
 export class ParticleSystem {
   public readonly points: THREE.Points;
@@ -44,8 +46,8 @@ export class ParticleSystem {
     const sctx = sparkCanvas.getContext('2d')!;
     const grad = sctx.createRadialGradient(32, 32, 2, 32, 32, 30);
     grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
-    grad.addColorStop(0.35, 'rgba(255, 230, 140, 0.9)');
-    grad.addColorStop(1, 'rgba(255, 160, 40, 0)');
+    grad.addColorStop(0.4, 'rgba(245, 250, 255, 0.72)');
+    grad.addColorStop(1, 'rgba(230, 240, 255, 0)');
     sctx.fillStyle = grad;
     sctx.fillRect(0, 0, 64, 64);
     const sparkTex = new THREE.CanvasTexture(sparkCanvas);
@@ -64,15 +66,16 @@ export class ParticleSystem {
     this.points.frustumCulled = false;
   }
 
-  public emitSparks(x: number, z: number, count = 24, intensity = 1): void {
+  public emitSparks(x: number, z: number, count = 24, intensity = 1, baseY = 0): void {
     for (let i = 0; i < count; i++) {
       if (this.particles.length >= MAX_PARTICLES) this.particles.shift();
       const angle = Math.random() * Math.PI * 2;
       const spd = (5 + Math.random() * 14) * Math.min(1.8, Math.max(0.6, intensity));
       this.particles.push({
         x,
-        y: 0.55 + Math.random() * 0.4,
+        y: baseY + 0.55 + Math.random() * 0.4,
         z,
+        groundY: baseY + 0.08,
         vx: Math.cos(angle) * spd,
         vy: 3.5 + Math.random() * 7.5,
         vz: Math.sin(angle) * spd,
@@ -86,12 +89,13 @@ export class ParticleSystem {
     }
   }
 
-  public emitDriftSmoke(x: number, z: number, vx: number, vz: number): void {
+  public emitDriftSmoke(x: number, z: number, vx: number, vz: number, baseY = 0): void {
     if (this.particles.length >= MAX_PARTICLES) this.particles.shift();
     this.particles.push({
       x: x + (Math.random() - 0.5) * 0.45,
-      y: 0.22,
+      y: baseY + 0.22,
       z: z + (Math.random() - 0.5) * 0.45,
+      groundY: baseY + 0.08,
       vx: vx * 0.15 + (Math.random() - 0.5) * 1.8,
       vy: 1.2 + Math.random() * 1.4,
       vz: vz * 0.15 + (Math.random() - 0.5) * 1.8,
@@ -104,12 +108,13 @@ export class ParticleSystem {
     });
   }
 
-  public emitNitroTrail(x: number, z: number, backX: number, backZ: number): void {
+  public emitNitroTrail(x: number, z: number, backX: number, backZ: number, baseY = 0): void {
     if (this.particles.length >= MAX_PARTICLES) this.particles.shift();
     this.particles.push({
       x: x + (Math.random() - 0.5) * 0.35,
-      y: 0.36 + (Math.random() - 0.5) * 0.12,
+      y: baseY + 0.42 + (Math.random() - 0.5) * 0.12,
       z: z + (Math.random() - 0.5) * 0.35,
+      groundY: baseY + 0.08,
       vx: backX * (8 + Math.random() * 6) + (Math.random() - 0.5) * 1.2,
       vy: (Math.random() - 0.3) * 1.0,
       vz: backZ * (8 + Math.random() * 6) + (Math.random() - 0.5) * 1.2,
@@ -119,6 +124,57 @@ export class ParticleSystem {
       g: 0.85,
       b: 1.0,
       gravity: 0,
+    });
+  }
+
+  public emitRainSpray(
+    x: number,
+    z: number,
+    backX: number,
+    backZ: number,
+    speedMs: number,
+    baseY = 0,
+    isNight = false
+  ): void {
+    const count = speedMs > 45 ? 3 : 2;
+    const speedRatio = Math.min(1.4, speedMs / 55);
+    const bright = isNight ? 0.45 : 0.62;
+    for (let i = 0; i < count; i++) {
+      if (this.particles.length >= MAX_PARTICLES) this.particles.shift();
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 0.75,
+        y: baseY + 0.25 + Math.random() * 0.35,
+        z: z + (Math.random() - 0.5) * 0.75,
+        groundY: baseY + 0.05,
+        vx: backX * (4 + Math.random() * 7) * speedRatio + (Math.random() - 0.5) * 2.2,
+        vy: (1.5 + Math.random() * 2.8) * speedRatio,
+        vz: backZ * (4 + Math.random() * 7) * speedRatio + (Math.random() - 0.5) * 2.2,
+        life: 0,
+        maxLife: 0.24 + Math.random() * 0.24,
+        r: bright * 0.85,
+        g: bright * 0.94,
+        b: bright * 1.05,
+        gravity: 5.5,
+      });
+    }
+  }
+
+  public emitGravelDust(x: number, z: number, backX: number, backZ: number, baseY = 0): void {
+    if (this.particles.length >= MAX_PARTICLES) this.particles.shift();
+    this.particles.push({
+      x: x + (Math.random() - 0.5) * 0.9,
+      y: baseY + 0.22 + Math.random() * 0.2,
+      z: z + (Math.random() - 0.5) * 0.9,
+      groundY: baseY + 0.05,
+      vx: backX * (3 + Math.random() * 4) + (Math.random() - 0.5) * 2.5,
+      vy: 1.4 + Math.random() * 2.2,
+      vz: backZ * (3 + Math.random() * 4) + (Math.random() - 0.5) * 2.5,
+      life: 0,
+      maxLife: 0.34 + Math.random() * 0.25,
+      r: 0.58,
+      g: 0.5,
+      b: 0.36,
+      gravity: 4.5,
     });
   }
 
@@ -135,8 +191,8 @@ export class ParticleSystem {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.z += p.vz * dt;
-      if (p.y < 0.08) {
-        p.y = 0.08;
+      if (p.y < p.groundY) {
+        p.y = p.groundY;
         p.vy *= -0.35;
       }
 

@@ -1,4 +1,5 @@
-import type { CarImpulseEvent, CarKinematics, PlayerState } from '../../../shared/types';
+import type { CarImpulseEvent, CarKinematics, PlayerState, ThemeId } from '../../../shared/types';
+import { THEMES } from '../../../shared/themes';
 import {
   findClosestPointOnTrack,
   segmentsIntersect,
@@ -21,7 +22,7 @@ import {
   solveCarCarCollision,
   solveTrackBarrierCollision,
 } from '../../../shared/physicsCollision';
-import { F1_SPECS } from '../../../shared/vehicleSpecs';
+import { computeSlopeAcceleration, computeSurfacePhysics, F1_SPECS } from '../../../shared/vehicleSpecs';
 
 export interface ControlInput {
   throttle: number; // W / ArrowUp (0..1)
@@ -34,11 +35,16 @@ export interface ControlInput {
 export interface PhysicsStepEvents {
   collidedWithCar: boolean;
   collidedWithWall: boolean;
+  scrapingWall: boolean;
   impactIntensity: number;
   impactX: number;
+  impactY: number;
   impactZ: number;
   impactNormalX: number;
   impactNormalZ: number;
+  scrapeX: number;
+  scrapeY: number;
+  scrapeZ: number;
   outgoingImpulses: CarImpulseEvent[];
   lapCompleted: boolean;
   raceFinished: boolean;
@@ -62,12 +68,15 @@ export class LocalCarPhysics {
   /** Prevents multi-frame double impulse against the same car during one contact */
   private carHitCooldowns = new Map<string, number>();
 
-  constructor(x: number, z: number, yaw: number) {
+  constructor(x: number, z: number, yaw: number, y = 0, slope = 0, bank = 0) {
     this.poseMatrix = createPoseMatrix(x, z, yaw);
     this.state = {
       x,
+      y,
       z,
       yaw,
+      slope,
+      bank,
       vx: 0,
       vz: 0,
       omega: 0,
@@ -77,6 +86,9 @@ export class LocalCarPhysics {
       isBraking: false,
       isHarvesting: false,
       isUndersteering: false,
+      isAquaplaning: false,
+      isOffTrack: false,
+      isScrapingWall: false,
       isDrifting: false,
       isNitro: false,
       nitroAmount: 100,
@@ -85,13 +97,16 @@ export class LocalCarPhysics {
     };
   }
 
-  public resetToGrid(x: number, z: number, yaw: number): void {
+  public resetToGrid(x: number, z: number, yaw: number, y = 0, slope = 0, bank = 0): void {
     this.poseMatrix = createPoseMatrix(x, z, yaw);
     this.ersEnergyMj = F1_SPECS.ersMaxEnergyMj;
     this.state = {
       x,
+      y,
       z,
       yaw,
+      slope,
+      bank,
       vx: 0,
       vz: 0,
       omega: 0,
@@ -101,6 +116,9 @@ export class LocalCarPhysics {
       isBraking: false,
       isHarvesting: false,
       isUndersteering: false,
+      isAquaplaning: false,
+      isOffTrack: false,
+      isScrapingWall: false,
       isDrifting: false,
       isNitro: false,
       nitroAmount: 100,
@@ -122,13 +140,19 @@ export class LocalCarPhysics {
     const info = findClosestPointOnTrack(track, this.state.x, this.state.z, this.lastSampleIndex);
     const yaw = Math.atan2(info.tx, info.tz);
     this.state.x = info.closestX;
+    this.state.y = info.closestY;
     this.state.z = info.closestZ;
     this.state.yaw = yaw;
+    this.state.slope = info.slope;
+    this.state.bank = info.bank;
     this.state.vx = 0;
     this.state.vz = 0;
     this.state.omega = 0;
     this.state.speed = 0;
     this.state.longG = 0;
+    this.state.isAquaplaning = false;
+    this.state.isOffTrack = false;
+    this.state.isScrapingWall = false;
     this.poseMatrix = createPoseMatrix(this.state.x, this.state.z, this.state.yaw);
     this.lastSampleIndex = info.sampleIndex;
     this.impactSlideTimer = 0;
@@ -156,16 +180,22 @@ export class LocalCarPhysics {
     otherPlayers: PlayerState[],
     canMove: boolean,
     totalLaps: number,
-    raceElapsedMs: number
+    raceElapsedMs: number,
+    themeId: ThemeId = 'night'
   ): PhysicsStepEvents {
     const events: PhysicsStepEvents = {
       collidedWithCar: false,
       collidedWithWall: false,
+      scrapingWall: false,
       impactIntensity: 0,
       impactX: this.state.x,
+      impactY: this.state.y,
       impactZ: this.state.z,
       impactNormalX: 0,
       impactNormalZ: 0,
+      scrapeX: this.state.x,
+      scrapeY: this.state.y,
+      scrapeZ: this.state.z,
       outgoingImpulses: [],
       lapCompleted: false,
       raceFinished: false,
@@ -188,6 +218,10 @@ export class LocalCarPhysics {
     s.steerAngle += (targetSteer - s.steerAngle) * Math.min(1, dt * 7.8);
 
     if (!canMove) {
+      const preTrackInfo = findClosestPointOnTrack(track, s.x, s.z, this.lastSampleIndex);
+      s.y = preTrackInfo.surfaceY;
+      s.slope = preTrackInfo.slope;
+      s.bank = preTrackInfo.bank;
       s.vx *= 0.85;
       s.vz *= 0.85;
       s.omega *= 0.8;
@@ -197,21 +231,37 @@ export class LocalCarPhysics {
       s.isBraking = input.brake > 0.1;
       s.isHarvesting = false;
       s.isUndersteering = false;
+      s.isAquaplaning = false;
+      s.isOffTrack = preTrackInfo.isOffTrack;
+      s.isScrapingWall = false;
       s.isNitro = false;
       this.poseMatrix = createPoseMatrix(s.x, s.z, s.yaw);
       return events;
     }
 
-    // 1. Real F1 Aerodynamics & Centrifugal Force Limit in Corners!
+    // Sample current track elevation, longitudinal slope, lateral banking & off-track runoff surface
+    const theme = THEMES[themeId] ?? THEMES.night;
+    const preTrackInfo = findClosestPointOnTrack(track, s.x, s.z, this.lastSampleIndex);
+    this.lastSampleIndex = preTrackInfo.sampleIndex;
+    const preFwdAxis = extractForwardAxis(createPoseMatrix(s.x, s.z, s.yaw));
+    const headingAlign = preFwdAxis.x * preTrackInfo.tx + preFwdAxis.z * preTrackInfo.tz;
+    const carSlopeSin = preTrackInfo.slope * headingAlign;
+    const carBankRad = preTrackInfo.bank * (headingAlign >= 0 ? 1 : -1);
+    const slopeCos = Math.sqrt(Math.max(0.5, 1 - carSlopeSin * carSlopeSin));
+    const bankCos = Math.cos(carBankRad);
+    s.y = preTrackInfo.surfaceY;
+    s.slope = carSlopeSin;
+    s.bank = carBankRad;
+    s.isOffTrack = preTrackInfo.isOffTrack;
+
+    // 1. Real F1 Aerodynamics, Wet-Track Grip, Aquaplaning & Banked Corner Centrifugal Limit!
     const {
       massKg,
       gravity,
       airDensity,
       icePowerW,
       ersDeployPowerW,
-      dragAreaCdA,
       downforceAreaClA,
-      rollingResistanceCrr,
       tireTractionMu,
       tireLateralMu,
       brakeFrictionMu,
@@ -224,6 +274,10 @@ export class LocalCarPhysics {
       ersDeployRateMjPerSec,
       ersMaxBrakeHarvestMjPerSec,
       ersThermalHarvestMjPerSec,
+      barrierKineticMu,
+      barrierBaseNormalFactor,
+      barrierSteerNormalFactor,
+      barrierViscousDragNPerMs,
     } = F1_SPECS;
 
     this.poseMatrix = createPoseMatrix(s.x, s.z, s.yaw);
@@ -231,49 +285,73 @@ export class LocalCarPhysics {
     const prevFwd = prevLocal.forward;
     const speedMag = Math.abs(prevFwd);
 
+    const activeSurface = preTrackInfo.isOffTrack ? track.environment.runoffSurface : 'asphalt';
+    const surf = computeSurfacePhysics({
+      rainIntensity: theme.rainIntensity,
+      gripMultiplier: theme.gripMultiplier,
+      brakeGripMultiplier: theme.brakeGripMultiplier,
+      tractionGripMultiplier: theme.tractionGripMultiplier,
+      lateralDampingMultiplier: theme.lateralDampingMultiplier,
+      speedMs: speedMag,
+      surface: activeSurface,
+      inTunnel: preTrackInfo.inTunnel,
+    });
+
     const qPre = 0.5 * airDensity * speedMag * speedMag;
     const preDownforceN = qPre * downforceAreaClA;
-    const preNormalLoadN = massKg * gravity + preDownforceN;
-    // Maximum lateral force F1 tires can hold before centrifugal force pushes car wide:
-    const maxLateralGripN = tireLateralMu * preNormalLoadN;
+    const preNormalLoadN = massKg * gravity * slopeCos * bankCos + preDownforceN;
+    // Maximum lateral force tires can hold (reduced in rain, aquaplaning & off-track gravel/grass!)
+    const maxLateralGripN = tireLateralMu * surf.lateralMuScale * preNormalLoadN;
 
-    // Demanded steering yaw rate (agile in slow Monaco hairpins, physically limited by centrifugal grip!)
+    // Demanded steering yaw rate (physically limited by wet/dry tire grip + road banking!)
     const lowSpeedRamp = Math.min(1, speedMag / 6.0);
     const dirSign = prevFwd >= -0.5 ? 1 : -1;
     const impactSteerScale = this.impactSlideTimer > 0.3 ? 0.55 : 1.0;
-    const demandedSteerOmega = s.steerAngle * 2.35 * lowSpeedRamp * dirSign * impactSteerScale;
+    const wetSteerResponse = 1 - surf.aquaplaneIntensity * 0.08;
+    const demandedSteerOmega =
+      s.steerAngle * 2.35 * lowSpeedRamp * dirSign * impactSteerScale * wetSteerResponse;
 
-    // Centrifugal force demanded by steering: F_c = m * v * omega (= m * v^2 / R)
+    // Centrifugal force demanded by steering: F_c = m * v * omega
     const demandedCentrifugalN = massKg * speedMag * Math.abs(demandedSteerOmega);
+    const turnSign = demandedSteerOmega >= 0 ? 1 : -1;
+    // Road banking gravitational component: positive bank (+right edge up) assists left turns (+turnSign)
+    const bankAssistN =
+      Math.abs(demandedSteerOmega) > 0.01
+        ? massKg * gravity * Math.sin(carBankRad) * turnSign
+        : 0;
+    const requiredTireLatN = Math.max(0, demandedCentrifugalN - bankAssistN);
 
     let effectiveSteerOmega = demandedSteerOmega;
     let centrifugalPushSideAccel = 0;
     let understeerScrubDragN = 0;
     s.isUndersteering = false;
 
-    if (speedMag > 6 && demandedCentrifugalN > maxLateralGripN) {
-      // CENTRIFUGAL OVERLOAD: Speed is too high for this turn!
-      // 1) Front tire yaw rate saturates at physical grip ceiling (true understeer!)
-      const maxPhysicalOmega = maxLateralGripN / (massKg * speedMag);
-      effectiveSteerOmega = Math.sign(demandedSteerOmega) * maxPhysicalOmega;
+    if (speedMag > 5.5 && requiredTireLatN > maxLateralGripN) {
+      // CENTRIFUGAL OVERLOAD: Speed exceeds wet/dry tire lateral grip (or off-camber corner limit!)
+      const maxPhysicalOmega = Math.max(0.14, (maxLateralGripN + bankAssistN) / (massKg * speedMag));
+      effectiveSteerOmega = turnSign * maxPhysicalOmega;
 
-      // 2) Excess centrifugal force pushes the car radially OUTWARD (opposite of turn direction)
-      const excessCentrifugalN = demandedCentrifugalN - maxLateralGripN;
-      const outwardSign = -Math.sign(demandedSteerOmega); // Turn left (+omega) -> push right (-side)
-      centrifugalPushSideAccel = Math.min(26, (excessCentrifugalN / massKg) * 0.42) * outwardSign;
+      const excessCentrifugalN = requiredTireLatN - maxLateralGripN;
+      const outwardSign = -turnSign;
+      const slideFactor = theme.isRainy ? 0.4 : 0.42;
+      centrifugalPushSideAccel = Math.min(24, (excessCentrifugalN / massKg) * slideFactor) * outwardSign;
 
-      // 3) Sliding front tires scrub speed slightly (realistic tire slip drag)
-      understeerScrubDragN = Math.min(9500, excessCentrifugalN * 0.18);
-      s.isUndersteering = excessCentrifugalN > maxLateralGripN * 0.08;
+      // Sliding tires naturally scrub speed to help recover the apex cleanly
+      understeerScrubDragN = Math.min(9500, excessCentrifugalN * 0.19);
+      s.isUndersteering = excessCentrifugalN > maxLateralGripN * 0.1;
     }
+
+    s.isAquaplaning =
+      surf.aquaplaneIntensity > 0.35 &&
+      (s.isUndersteering || Math.abs(s.steerAngle) > 0.2 || input.brake > 0.25 || surf.aquaplaneIntensity > 0.72);
 
     const actualCentrifugalN = massKg * speedMag * Math.abs(effectiveSteerOmega);
     s.latG = Math.round(((actualCentrifugalN / (massKg * gravity)) * Math.sign(effectiveSteerOmega || 1)) * 10) / 10;
     if (Math.abs(effectiveSteerOmega) < 0.02) s.latG = 0;
 
     s.yaw += (effectiveSteerOmega + s.omega) * dt;
-    // Allow collision-induced spin to play out visibly before tire grip recovers it
-    const omegaDamp = this.impactSlideTimer > 0.25 ? 2.1 : 5.4;
+    const omegaDamp =
+      (this.impactSlideTimer > 0.25 ? 2.1 : 5.4) * (theme.isRainy ? 0.92 : 1.0);
     s.omega *= Math.exp(-omegaDamp * dt);
     if (Math.abs(s.omega) < 0.01) s.omega = 0;
 
@@ -281,15 +359,15 @@ export class LocalCarPhysics {
     this.poseMatrix = createPoseMatrix(s.x, s.z, s.yaw);
     const localVel = worldToLocalVelocity(this.poseMatrix, s.vx, s.vz);
     let vFwd = localVel.forward;
-    let vSide = localVel.side + centrifugalPushSideAccel * dt;
+    // Lateral gravity pull from road camber/banking (subtle pull down banking bowl or off-camber drop)
+    const bankSlideAccel = gravity * Math.sin(carBankRad) * (theme.isRainy ? 0.22 : 0.18);
+    let vSide = localVel.side + (centrifugalPushSideAccel + bankSlideAccel) * dt;
 
-    // 3. Real Formula 1 Longitudinal Force Physics (F = m * a)
+    // 3. Real Formula 1 Longitudinal Force Physics with Dedicated Uphill / Downhill & Wet-Track Formulas
     const absV = Math.abs(vFwd);
     const qDyn = 0.5 * airDensity * absV * absV;
     const downforceN = qDyn * downforceAreaClA;
-    const dragForceN = qDyn * dragAreaCdA + understeerScrubDragN;
-    const normalLoadN = massKg * gravity + downforceN;
-    const rollingForceN = rollingResistanceCrr * normalLoadN;
+    const normalLoadN = massKg * gravity * slopeCos * bankCos + downforceN;
 
     // 4. F1 ERS Battery System (Shift = +120 kW MGU-K Deploy | Space/S Braking = MGU-K Regen Harvest)
     const wantsErs =
@@ -306,25 +384,25 @@ export class LocalCarPhysics {
       this.ersEnergyMj = Math.max(0, this.ersEnergyMj - ersDeployRateMjPerSec * dt);
     }
 
-    // 5. Compute Net Longitudinal Force (N) -> Acceleration a = F_net / m (m/s^2)
-    // Smooth NFS-style progressive hydraulic brake pressure ramp (no sudden brick-wall stop!)
+    // 5. Compute Pedal Forces + Wet/Dry Tire Friction Limits
     if (input.brake > 0.05 && vFwd > 0.6 && !this.finished) {
       this.brakePressure = Math.min(1, this.brakePressure + brakePedalRampUp * dt);
     } else {
       this.brakePressure = Math.max(0, this.brakePressure - brakePedalRampDown * dt);
     }
 
-    let netForceN = 0;
+    let driveForceN = 0;
+    let brakeForceN = 0;
+    let reverseForceN = 0;
     s.isBraking = false;
 
     if (!this.finished) {
       if (input.brake > 0.05 && vFwd > 0.6) {
-        // Progressive NFS-style braking: gentle feather on short tap, firm ~2.2G on sustained hold
         s.isBraking = true;
-        const maxTireBrakeN = brakeFrictionMu * normalLoadN;
+        // Wet braking reduces tire grip ceiling (~33-42% longer braking distance in rain!)
+        const maxTireBrakeN = brakeFrictionMu * surf.brakeMuScale * normalLoadN;
         const effectivePedal = 0.25 + 0.75 * this.brakePressure;
-        const brakeForceN = Math.min(maxBrakeForceN, maxTireBrakeN) * input.brake * effectivePedal;
-        netForceN -= brakeForceN;
+        brakeForceN = Math.min(maxBrakeForceN, maxTireBrakeN) * input.brake * effectivePedal;
 
         // MGU-K Regenerative Braking Harvest charges the 4.0 MJ ERS battery!
         if (vFwd > 5 && this.ersEnergyMj < ersMaxEnergyMj) {
@@ -334,23 +412,26 @@ export class LocalCarPhysics {
           s.isHarvesting = true;
         }
       } else if (input.reverse > 0.05 && vFwd <= 0.6) {
-        // Reverse gear (S / ArrowDown only — Space never reverses!)
-        const revForceN = 5200 * input.reverse;
-        netForceN -= revForceN;
+        reverseForceN = 5200 * surf.tractionMuScale * input.reverse;
       } else if (input.throttle > 0.05) {
         if (vFwd < -0.5) {
-          // Braking out of reverse
           s.isBraking = true;
-          netForceN += 14000 * input.throttle;
+          driveForceN = 14000 * surf.brakeMuScale * input.throttle;
         } else {
-          // Real F1 power-curve tractive force: F = min(mu * N, P / max(v, v_min))
+          // Real F1 power-curve tractive force limited by wet/dry tire grip:
           const totalPowerW = icePowerW + (wantsErs ? ersDeployPowerW : 0);
           const powerLimitedForceN = totalPowerW / Math.max(absV, 11.5);
-          const tractionLimitedForceN = tireTractionMu * normalLoadN;
-          const driveForceN = Math.min(powerLimitedForceN, tractionLimitedForceN) * input.throttle;
-          netForceN += driveForceN;
+          const tractionLimitedForceN = tireTractionMu * surf.tractionMuScale * normalLoadN;
+          driveForceN = Math.min(powerLimitedForceN, tractionLimitedForceN) * input.throttle;
 
-          // Subtle MGU-H exhaust thermal recovery when on throttle without deploying ERS
+          // Subtle wet-weather rear wheelspin feedback only under aggressive ERS/full-lock exit
+          if (theme.isRainy && powerLimitedForceN > tractionLimitedForceN * 1.15 && Math.abs(s.steerAngle) > 0.3 && absV > 12 && absV < 50) {
+            const excessRatio = Math.min(1, (powerLimitedForceN - tractionLimitedForceN) / tractionLimitedForceN);
+            const slipKick = excessRatio * theme.rainIntensity * Math.abs(s.steerAngle) * (wantsErs ? 0.75 : 0.35);
+            vSide += -Math.sign(s.steerAngle) * slipKick * 1.4 * dt;
+            s.omega = Math.max(-1.0, Math.min(1.0, s.omega + Math.sign(s.steerAngle) * slipKick * 0.2 * dt));
+          }
+
           if (!wantsErs && vFwd > 25 && this.ersEnergyMj < ersMaxEnergyMj) {
             this.ersEnergyMj = Math.min(
               ersMaxEnergyMj,
@@ -360,25 +441,32 @@ export class LocalCarPhysics {
         }
       }
     } else {
-      // Smooth engine braking after crossing finish line
-      netForceN -= Math.sign(vFwd) * 4200;
+      if (vFwd > 0.1) brakeForceN = 4200 * surf.brakeMuScale;
+      else if (vFwd < -0.1) driveForceN = 4200 * surf.brakeMuScale;
     }
 
-    // Apply aerodynamic drag + rolling resistance opposite to motion
-    if (absV > 0.05) {
-      const resistSign = Math.sign(vFwd);
-      netForceN -= resistSign * (dragForceN + rollingForceN);
-    }
+    const slopeAccel = computeSlopeAcceleration({
+      vFwd,
+      slopeSin: carSlopeSin,
+      driveForceN,
+      brakeForceN,
+      reverseForceN,
+      extraDragN: understeerScrubDragN + surf.hydroDragN,
+      extraRollCrr: surf.extraRollCrr,
+    });
 
     const prevVFwd = vFwd;
-    const accelMs2 = netForceN / massKg;
-    vFwd += accelMs2 * dt;
+    vFwd += slopeAccel.accelMs2 * dt;
 
-    // Prevent brake from crossing zero into reverse
     if (s.isBraking && prevVFwd > 0 && vFwd < 0) {
       vFwd = 0;
     }
-    if (Math.abs(vFwd) < 0.08 && input.throttle === 0 && input.reverse === 0) {
+    if (
+      Math.abs(vFwd) < 0.08 &&
+      Math.abs(carSlopeSin) < 0.01 &&
+      input.throttle === 0 &&
+      input.reverse === 0
+    ) {
       vFwd = 0;
     }
 
@@ -386,9 +474,9 @@ export class LocalCarPhysics {
     s.longG = Math.round(((vFwd - prevVFwd) / (dt * gravity)) * 10) / 10;
     s.nitroAmount = (this.ersEnergyMj / ersMaxEnergyMj) * 100;
 
-    // 6. High-Downforce F1 Lateral Grip (drops during car-hit knockback so real players also slide!)
+    // 6. High-Downforce Lateral Grip (scaled by wet rain film, aquaplaning & off-track surface!)
     const downforceGripBonus = (downforceN / (massKg * gravity)) * 2.2;
-    const lateralGrip =
+    const baseLateralGrip =
       this.impactSlideTimer > 0.25
         ? 2.1
         : this.impactSlideTimer > 0
@@ -396,6 +484,7 @@ export class LocalCarPhysics {
           : s.isUndersteering
             ? 4.6
             : 11.5 + downforceGripBonus;
+    const lateralGrip = Math.max(1.4, baseLateralGrip * surf.lateralDampingScale);
     vSide *= Math.exp(-lateralGrip * dt);
 
     // 7. Reconstruct world velocity vector via rotation matrix R(yaw) * v_local
@@ -456,6 +545,7 @@ export class LocalCarPhysics {
         if (intensity > events.impactIntensity) {
           events.impactIntensity = intensity;
           events.impactX = res.contact.contactX;
+          events.impactY = s.y;
           events.impactZ = res.contact.contactZ;
           events.impactNormalX = -res.contact.nx;
           events.impactNormalZ = -res.contact.nz;
@@ -482,9 +572,12 @@ export class LocalCarPhysics {
       myBody.vel.omega = s.omega;
     }
 
-    // 9. Matrix 4-Corner Rigid-Body Track Barrier Collision Solver
+    // 9. Matrix 4-Corner Rigid-Body Track Barrier Collision + Continuous Barrier Scraping Friction
     const barrier = solveTrackBarrierCollision(myBody, track, this.lastSampleIndex);
     this.lastSampleIndex = barrier.trackInfo.sampleIndex;
+    s.y = barrier.trackInfo.surfaceY;
+    s.isOffTrack = barrier.trackInfo.isOffTrack;
+    s.isScrapingWall = false;
 
     if (barrier.hit) {
       s.x += barrier.pushX;
@@ -501,6 +594,7 @@ export class LocalCarPhysics {
         if (intensity > events.impactIntensity) {
           events.impactIntensity = intensity;
           events.impactX = barrier.contactX;
+          events.impactY = s.y;
           events.impactZ = barrier.contactZ;
           events.impactNormalX = barrier.nx;
           events.impactNormalZ = barrier.nz;
@@ -508,10 +602,42 @@ export class LocalCarPhysics {
       }
     }
 
+    // Continuous Barrier Scraping Friction: when leaning/riding along the guardrail,
+    // metal-on-barrier kinetic friction + scraping resistance steadily slows the car!
+    if (barrier.hit || barrier.scraping) {
+      const vTan = s.vx * barrier.tx + s.vz * barrier.tz;
+      const absVTan = Math.abs(vTan);
+      if (absVTan > 0.25) {
+        s.isScrapingWall = true;
+        events.scrapingWall = true;
+        events.scrapeX = barrier.contactX;
+        events.scrapeY = s.y;
+        events.scrapeZ = barrier.contactZ;
+
+        // steer = +1 left, -1 right; wallSide = -1 left barrier, +1 right barrier
+        const steerIntoWall = Math.max(0, -input.steer * barrier.wallSide);
+        const latPushFactor = Math.abs(s.latG) * 0.35;
+        const wallNormalForceN =
+          massKg *
+            gravity *
+            (barrierBaseNormalFactor + steerIntoWall * barrierSteerNormalFactor + latPushFactor) +
+          Math.min(12_000, barrier.penetration * 22_000);
+
+        const wallFrictionForceN =
+          barrierKineticMu * wallNormalForceN + barrierViscousDragNPerMs * absVTan;
+        const dvTan = Math.min(absVTan, (wallFrictionForceN / massKg) * dt) * Math.sign(vTan);
+        s.vx -= barrier.tx * dvTan;
+        s.vz -= barrier.tz * dvTan;
+      }
+    }
+
     const fwd = extractForwardAxis(this.poseMatrix);
     const finalPos = extractPosition(this.poseMatrix);
     s.x = finalPos.x;
     s.z = finalPos.z;
+    const finalAlign = fwd.x * barrier.trackInfo.tx + fwd.z * barrier.trackInfo.tz;
+    s.slope = barrier.trackInfo.slope * finalAlign;
+    s.bank = barrier.trackInfo.bank * (finalAlign >= 0 ? 1 : -1);
     s.speed = s.vx * fwd.x + s.vz * fwd.z;
     s.wheelSpin += (s.speed * dt) / CAR_WHEEL_RADIUS;
 
