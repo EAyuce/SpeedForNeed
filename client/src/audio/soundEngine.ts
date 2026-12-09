@@ -7,6 +7,7 @@ export class SoundEngine {
   private engineOsc: OscillatorNode | null = null;
   private engineSubOsc: OscillatorNode | null = null;
   private engineGain: GainNode | null = null;
+  private rainGain: GainNode | null = null;
   private muted = false;
   private initialized = false;
 
@@ -45,6 +46,34 @@ export class SoundEngine {
 
       this.engineOsc.start();
       this.engineSubOsc.start();
+
+      // Subtle filtered rain ambience noise generator
+      const bufSize = this.ctx.sampleRate * 2;
+      const noiseBuf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      let b0 = 0;
+      for (let i = 0; i < bufSize; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.92 * b0 + white * 0.08;
+        data[i] = b0 * 2.4 + white * 0.22;
+      }
+      const rainSrc = this.ctx.createBufferSource();
+      rainSrc.buffer = noiseBuf;
+      rainSrc.loop = true;
+
+      const rainFilter = this.ctx.createBiquadFilter();
+      rainFilter.type = 'bandpass';
+      rainFilter.frequency.value = 1350;
+      rainFilter.Q.value = 0.65;
+
+      this.rainGain = this.ctx.createGain();
+      this.rainGain.gain.value = 0;
+
+      rainSrc.connect(rainFilter);
+      rainFilter.connect(this.rainGain);
+      this.rainGain.connect(this.ctx.destination);
+      rainSrc.start();
+
       this.initialized = true;
     } catch {
       // Browser audio blocked or unsupported
@@ -56,6 +85,16 @@ export class SoundEngine {
     if (this.engineGain && this.ctx) {
       this.engineGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
     }
+    if (this.rainGain && this.ctx) {
+      this.rainGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
+    }
+  }
+
+  public updateRainAmbience(rainIntensity: number, active: boolean): void {
+    if (!this.initialized || !this.ctx || !this.rainGain) return;
+    const now = this.ctx.currentTime;
+    const target = this.muted || !active ? 0 : Math.min(0.055, rainIntensity * 0.048);
+    this.rainGain.gain.setTargetAtTime(target, now, 0.18);
   }
 
   public isMuted(): boolean {

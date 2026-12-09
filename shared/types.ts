@@ -1,13 +1,13 @@
-export type ThemeId = 'night-neon' | 'sunset-coast' | 'day-gp' | 'arctic-twilight';
+export type ThemeId = 'night' | 'morning' | 'morning-rain' | 'night-rain';
 
 export type TrackId =
-  | 'neon-ring'
-  | 'apex-gp'
-  | 'monoposto-gp'
+  | 'bahrain'
   | 'monza'
   | 'monaco'
   | 'interlagos'
-  | 'nurburgring';
+  | 'nurburgring'
+  | 'neon-ring'
+  | 'apex-gp';
 
 export type RacePhase = 'lobby' | 'countdown' | 'racing' | 'finished';
 
@@ -36,8 +36,11 @@ export interface RaceConfig {
 
 export interface CarKinematics {
   x: number;
+  y: number; // Track surface elevation (meters)
   z: number;
   yaw: number;
+  slope: number; // Road grade sin(theta) = dy / ds (+uphill, -downhill)
+  bank: number;  // Road lateral camber/banking angle in radians (+ raises right edge)
   vx: number;
   vz: number;
   omega: number;
@@ -47,6 +50,9 @@ export interface CarKinematics {
   isBraking: boolean;
   isHarvesting: boolean;
   isUndersteering: boolean; // True when centrifugal force exceeds tire lateral grip!
+  isAquaplaning: boolean;   // True when wet standing water film reduces high-speed grip
+  isOffTrack: boolean;      // True when tires leave the racing asphalt onto runoff/gravel/grass
+  isScrapingWall: boolean; // True when pressed/scraping along track barrier
   isDrifting: boolean;
   isNitro: boolean; // True when F1 ERS battery deployment (Shift) is active
   nitroAmount: number; // ERS battery charge percentage (0..100 -> 0..4.0 MJ)

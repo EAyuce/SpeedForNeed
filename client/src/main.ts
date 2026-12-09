@@ -4,7 +4,7 @@ import {
   type RaceConfig,
   type RacePhase,
 } from '../../shared/types';
-import { THEME_LIST } from '../../shared/themes';
+import { THEME_LIST, THEMES } from '../../shared/themes';
 import { getTrackData, TRACK_LIST } from '../../shared/track';
 import { computeF1Gear, F1_SPECS } from '../../shared/vehicleSpecs';
 import { CAR_SCALE } from '../../shared/physicsCollision';
@@ -54,7 +54,9 @@ const hudNitroPct = document.getElementById('hud-nitro-pct')!;
 const hudNitroFill = document.getElementById('hud-nitro-fill')!;
 const tagHarvest = document.getElementById('tag-harvest')!;
 const tagNitro = document.getElementById('tag-nitro')!;
+const tagWet = document.getElementById('tag-wet')!;
 const tagUndersteer = document.getElementById('tag-understeer')!;
+const tagOfftrack = document.getElementById('tag-offtrack')!;
 const tagCollision = document.getElementById('tag-collision')!;
 const btnCam = document.getElementById('btn-cam') as HTMLButtonElement;
 const btnLine = document.getElementById('btn-line') as HTMLButtonElement;
@@ -77,8 +79,8 @@ const btnSpecResults = document.getElementById('btn-spec-results') as HTMLButton
 
 // --- Application State ---
 let config: RaceConfig = {
-  theme: 'night-neon',
-  trackId: 'neon-ring',
+  theme: 'night',
+  trackId: 'bahrain',
   totalLaps: 3,
 };
 let phase: RacePhase = 'lobby';
@@ -106,11 +108,14 @@ nameInput.value = myName;
 // --- Core Subsystems ---
 const renderer = new GameRenderer(canvas, config.theme, config.trackId);
 const sound = new SoundEngine();
-const initialTrack = getTrackData(config.trackId);
+const initialTrack = getTrackData(config.trackId, config.theme);
 const physics = new LocalCarPhysics(
   initialTrack.startingGrid[0].x,
   initialTrack.startingGrid[0].z,
-  initialTrack.startingGrid[0].yaw
+  initialTrack.startingGrid[0].yaw,
+  initialTrack.startingGrid[0].y,
+  initialTrack.startingGrid[0].slope,
+  initialTrack.startingGrid[0].bank
 );
 
 // --- Keyboard Input ---
@@ -141,7 +146,7 @@ window.addEventListener('keydown', (e) => {
   } else if (e.code === 'KeyM') {
     toggleMute();
   } else if (e.code === 'KeyR' && phase === 'racing' && !physics.finished) {
-    physics.recoverToTrack(getTrackData(config.trackId));
+    physics.recoverToTrack(getTrackData(config.trackId, config.theme));
     showToast('Piste Geri Döndürüldü');
   } else if (physics.finished && phase !== 'lobby') {
     if (e.code === 'KeyQ' || e.code === 'ArrowLeft' || e.code === 'KeyA') {
@@ -339,9 +344,9 @@ function applyPhaseTransition(
 
     if (prevPhase === 'lobby') {
       const me = players.find((p) => p.id === myId);
-      const track = getTrackData(config.trackId);
+      const track = getTrackData(config.trackId, config.theme);
       const slot = track.startingGrid[(me?.gridIndex ?? 0) % track.startingGrid.length];
-      physics.resetToGrid(slot.x, slot.z, slot.yaw);
+      physics.resetToGrid(slot.x, slot.z, slot.yaw, slot.y, slot.slope, slot.bank);
     }
     if (countdownValue !== undefined) {
       updateCountdownBanner(countdownValue);
@@ -352,9 +357,9 @@ function applyPhaseTransition(
     raceHud.classList.remove('hidden');
     if (prevPhase === 'lobby') {
       const me = players.find((p) => p.id === myId);
-      const track = getTrackData(config.trackId);
+      const track = getTrackData(config.trackId, config.theme);
       const slot = track.startingGrid[(me?.gridIndex ?? 0) % track.startingGrid.length];
-      physics.resetToGrid(slot.x, slot.z, slot.yaw);
+      physics.resetToGrid(slot.x, slot.z, slot.yaw, slot.y, slot.slope, slot.bank);
       showToast('Devam eden yarışa katıldın!');
     } else if (prevPhase === 'countdown') {
       countdownText.textContent = 'BAŞLA!';
@@ -626,7 +631,13 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
 
   const gVal = s.longG ?? 0;
   const latVal = Math.abs(s.latG ?? 0);
-  hudGForce.textContent = `İVME ${gVal >= 0 ? '+' : ''}${gVal.toFixed(1)}G · YANAL ${latVal.toFixed(1)}G`;
+  const gradePct = Math.round((s.slope ?? 0) * 100);
+  const bankDeg = Math.round(((s.bank ?? 0) * 180) / Math.PI);
+  const gradeSuffix =
+    Math.abs(gradePct) >= 1 ? ` · EĞİM ${gradePct > 0 ? '+' : ''}${gradePct}%` : '';
+  const bankSuffix =
+    Math.abs(bankDeg) >= 2 ? ` · YATIK ${bankDeg > 0 ? '+' : ''}${bankDeg}°` : '';
+  hudGForce.textContent = `İVME ${gVal >= 0 ? '+' : ''}${gVal.toFixed(1)}G · YANAL ${latVal.toFixed(1)}G${gradeSuffix}${bankSuffix}`;
 
   const ersPct = Math.round(s.nitroAmount);
   if (ersPct !== lastNitroShown) {
@@ -646,10 +657,16 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
 
   hudTime.textContent = formatTime(raceElapsedMs);
 
+  const activeTheme = THEMES[config.theme] ?? THEMES.night;
+  const isAqua = Boolean(s.isAquaplaning);
   tagHarvest.classList.toggle('on', Boolean(s.isHarvesting));
   tagNitro.classList.toggle('on', s.isNitro);
+  tagWet.textContent = isAqua ? 'AQUAPLANING!' : activeTheme.isRainy ? `ISLAK %${Math.round(activeTheme.gripMultiplier * 100)}` : 'KURU ZEMİN';
+  tagWet.classList.toggle('on', activeTheme.isRainy);
+  tagWet.classList.toggle('aqua', isAqua);
   tagUndersteer.classList.toggle('on', Boolean(s.isUndersteering));
-  tagCollision.classList.toggle('on', !spectated && collisionFlashTimer > 0);
+  tagOfftrack.classList.toggle('on', Boolean(s.isOffTrack));
+  tagCollision.classList.toggle('on', (!spectated && collisionFlashTimer > 0) || Boolean(s.isScrapingWall));
 
   const shownRank = spectated
     ? spectated.rank
@@ -723,7 +740,8 @@ function gameLoop(nowMs: number): void {
     collisionFlashTimer = Math.max(0, collisionFlashTimer - rawDt);
   }
 
-  const activeTrack = getTrackData(config.trackId);
+  const activeTheme = THEMES[config.theme] ?? THEMES.night;
+  const activeTrack = getTrackData(config.trackId, config.theme);
 
   // Fixed-timestep physics update (60 Hz)
   if (phase === 'countdown' || phase === 'racing' || phase === 'finished') {
@@ -738,13 +756,14 @@ function gameLoop(nowMs: number): void {
         remoteCars,
         phase === 'racing',
         config.totalLaps,
-        raceElapsedMs
+        raceElapsedMs,
+        config.theme
       );
 
       if (ev.collidedWithCar || ev.collidedWithWall) {
         collisionFlashTimer = 0.28;
         if (ev.impactIntensity > 0.14) {
-          renderer.particles.emitSparks(ev.impactX, ev.impactZ, 26, ev.impactIntensity);
+          renderer.particles.emitSparks(ev.impactX, ev.impactZ, 26, ev.impactIntensity, ev.impactY);
           renderer.triggerShake(ev.impactIntensity * 0.85);
           sound.playCollision(ev.impactIntensity);
           lan.send({
@@ -752,6 +771,9 @@ function gameLoop(nowMs: number): void {
             event: { x: ev.impactX, z: ev.impactZ, intensity: ev.impactIntensity },
           });
         }
+      } else if (ev.scrapingWall && Math.abs(physics.state.speed) > 5) {
+        // Continuous barrier scraping sparks while grinding along guardrail
+        renderer.particles.emitSparks(ev.scrapeX, ev.scrapeZ, 3, 0.55, ev.scrapeY);
       }
 
       // Immediately predict hit reaction locally (0ms) + send to server for bot/LAN player!
@@ -781,10 +803,11 @@ function gameLoop(nowMs: number): void {
       accumulator -= FIXED_DT;
     }
 
-    // Emit electric ERS boost plasma trail when Shift is active (no drift smoke!)
+    // Emit electric ERS boost plasma trail, wet-track rooster-tail water spray, & off-track gravel dust!
     const s = physics.state;
     const fwdX = Math.sin(s.yaw);
     const fwdZ = Math.cos(s.yaw);
+    const absSpd = Math.abs(s.speed);
 
     if (s.isNitro) {
       const exhaustBack = 2.4 * CAR_SCALE;
@@ -792,7 +815,32 @@ function gameLoop(nowMs: number): void {
         s.x - fwdX * exhaustBack,
         s.z - fwdZ * exhaustBack,
         -fwdX,
-        -fwdZ
+        -fwdZ,
+        s.y
+      );
+    }
+
+    if (activeTheme.isRainy && absSpd > 14) {
+      const sprayBack = 2.2 * CAR_SCALE;
+      renderer.particles.emitRainSpray(
+        s.x - fwdX * sprayBack,
+        s.z - fwdZ * sprayBack,
+        -fwdX,
+        -fwdZ,
+        absSpd,
+        s.y,
+        activeTheme.isNight
+      );
+    }
+
+    if (s.isOffTrack && absSpd > 8 && activeTrack.environment.runoffSurface !== 'asphalt-runoff') {
+      const dustBack = 2.1 * CAR_SCALE;
+      renderer.particles.emitGravelDust(
+        s.x - fwdX * dustBack,
+        s.z - fwdZ * dustBack,
+        -fwdX,
+        -fwdZ,
+        s.y
       );
     }
 
@@ -802,6 +850,7 @@ function gameLoop(nowMs: number): void {
       spectated ? spectated.isNitro : s.isNitro,
       phase === 'racing'
     );
+    sound.updateRainAmbience(activeTheme.rainIntensity, true);
 
     // Sync 20 Hz compact state updates to LAN server
     netSendAccum += rawDt;
@@ -811,8 +860,11 @@ function gameLoop(nowMs: number): void {
       lan.sendState({
         ...physics.state,
         x: r2(physics.state.x),
+        y: r2(physics.state.y),
         z: r2(physics.state.z),
         yaw: Math.round(physics.state.yaw * 1000) / 1000,
+        slope: Math.round(physics.state.slope * 1000) / 1000,
+        bank: Math.round(physics.state.bank * 1000) / 1000,
         vx: r2(physics.state.vx),
         vz: r2(physics.state.vz),
         omega: r2(physics.state.omega),
@@ -823,6 +875,9 @@ function gameLoop(nowMs: number): void {
         longG: physics.state.longG,
         latG: physics.state.latG,
         isUndersteering: physics.state.isUndersteering,
+        isAquaplaning: physics.state.isAquaplaning,
+        isOffTrack: physics.state.isOffTrack,
+        isScrapingWall: physics.state.isScrapingWall,
         lap: physics.lap,
         checkpoint: physics.checkpoint,
         totalProgress: Math.round(physics.totalProgress * 1000) / 1000,
@@ -839,6 +894,7 @@ function gameLoop(nowMs: number): void {
     }
   } else {
     sound.updateEngine(0, false, false);
+    sound.updateRainAmbience(activeTheme.rainIntensity * 0.4, false);
   }
 
   // Sync 3D Car Meshes (Local + Remotes)
@@ -850,8 +906,11 @@ function gameLoop(nowMs: number): void {
         ? {
             ...physics.state,
             x: activeTrack.startingGrid[0].x,
+            y: activeTrack.startingGrid[0].y,
             z: activeTrack.startingGrid[0].z,
             yaw: activeTrack.startingGrid[0].yaw,
+            slope: activeTrack.startingGrid[0].slope,
+            bank: activeTrack.startingGrid[0].bank,
           }
         : physics.state;
     renderer.syncCar(
@@ -861,18 +920,32 @@ function gameLoop(nowMs: number): void {
       true,
       localState,
       timeSec,
-      collisionFlashTimer > 0
+      collisionFlashTimer > 0 || physics.state.isScrapingWall
     );
   }
 
   for (const r of remoteCars) {
     activeIds.add(r.id);
     renderer.syncCar(r.id, r.name, r.color, false, r, timeSec, false);
-    if (r.isNitro && phase === 'racing') {
+    if (phase === 'racing') {
       const fx = Math.sin(r.yaw);
       const fz = Math.cos(r.yaw);
-      const exhaustBack = 2.4 * CAR_SCALE;
-      renderer.particles.emitNitroTrail(r.x - fx * exhaustBack, r.z - fz * exhaustBack, -fx, -fz);
+      if (r.isNitro) {
+        const exhaustBack = 2.4 * CAR_SCALE;
+        renderer.particles.emitNitroTrail(r.x - fx * exhaustBack, r.z - fz * exhaustBack, -fx, -fz, r.y ?? 0);
+      }
+      if (activeTheme.isRainy && Math.abs(r.speed) > 16) {
+        const sprayBack = 2.2 * CAR_SCALE;
+        renderer.particles.emitRainSpray(
+          r.x - fx * sprayBack,
+          r.z - fz * sprayBack,
+          -fx,
+          -fz,
+          Math.abs(r.speed),
+          r.y ?? 0,
+          activeTheme.isNight
+        );
+      }
     }
   }
   renderer.pruneCars(activeIds);

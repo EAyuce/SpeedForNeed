@@ -37,6 +37,11 @@ export class GameRenderer {
   private readonly dirLight: THREE.DirectionalLight;
   private readonly trackBuilder = new TrackSceneBuilder();
   private readonly cars = new Map<string, CarVisual>();
+  private readonly rainLines: THREE.LineSegments;
+  private readonly rainPositions: Float32Array;
+  private readonly rainOffsets: Float32Array;
+  private readonly rainMat: THREE.LineBasicMaterial;
+  private readonly rainCount = 1350;
 
   private currentTheme: ThemePalette;
   private currentTrack: TrackData;
@@ -53,8 +58,8 @@ export class GameRenderer {
   private readonly cockpitUp = new THREE.Vector3(0, 1, 0);
 
   constructor(canvas: HTMLCanvasElement, initialTheme: ThemeId, initialTrack: TrackId) {
-    this.currentTheme = THEMES[initialTheme];
-    this.currentTrack = getTrackData(initialTrack);
+    this.currentTheme = THEMES[initialTheme] ?? THEMES.night;
+    this.currentTrack = getTrackData(initialTrack, this.currentTheme.id);
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -119,6 +124,27 @@ export class GameRenderer {
     this.particles = new ParticleSystem();
     this.scene.add(this.particles.points);
 
+    // 3D Camera-Following Rain Streaks System (Morning Rain & Night Rain!)
+    this.rainPositions = new Float32Array(this.rainCount * 6);
+    this.rainOffsets = new Float32Array(this.rainCount * 3);
+    for (let i = 0; i < this.rainCount; i++) {
+      this.rainOffsets[i * 3] = (Math.random() - 0.5) * 90;
+      this.rainOffsets[i * 3 + 1] = Math.random() * 34;
+      this.rainOffsets[i * 3 + 2] = (Math.random() - 0.5) * 90;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    this.rainMat = new THREE.LineBasicMaterial({
+      color: 0xcce8ff,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rainGeo, this.rainMat);
+    this.rainLines.frustumCulled = false;
+    this.rainLines.visible = false;
+    this.scene.add(this.rainLines);
+
     this.rebuildWorld(initialTheme, initialTrack);
     window.addEventListener('resize', this.handleResize);
   }
@@ -130,16 +156,28 @@ export class GameRenderer {
   };
 
   public rebuildWorld(themeId: ThemeId, trackId: TrackId): void {
-    this.currentTheme = THEMES[themeId];
-    this.currentTrack = getTrackData(trackId);
+    this.currentTheme = THEMES[themeId] ?? THEMES.night;
+    this.currentTrack = getTrackData(trackId, this.currentTheme.id);
 
-    // Update sky shader, fog & lighting (extended visibility for real-scale straights)
+    // Update sky shader, fog, exposure & lighting
     updateSkyDomeTheme(this.skyMat, this.currentTheme);
+    this.renderer.toneMappingExposure = this.currentTheme.isNight
+      ? this.currentTheme.isRainy
+        ? 1.08
+        : 1.14
+      : this.currentTheme.isRainy
+        ? 0.96
+        : 1.06;
+
     this.scene.fog = new THREE.Fog(
       this.currentTheme.fogColor,
-      this.currentTheme.fogNear * 1.8,
-      this.currentTheme.fogFar * 2.1
+      this.currentTheme.fogNear * 1.65,
+      this.currentTheme.fogFar * 2.0
     );
+
+    this.rainLines.visible = this.currentTheme.isRainy;
+    this.rainMat.color.setHex(this.currentTheme.isNight ? 0xb6dcff : 0xdbe7f2);
+    this.rainMat.opacity = this.currentTheme.isNight ? 0.48 : 0.38;
 
     this.hemiLight.color.setHex(this.currentTheme.hemiSky);
     this.hemiLight.groundColor.setHex(this.currentTheme.hemiGround);
@@ -156,19 +194,20 @@ export class GameRenderer {
     const cx = (b.minX + b.maxX) / 2;
     const cz = (b.minZ + b.maxZ) / 2;
     const span = Math.max(b.maxX - b.minX, b.maxZ - b.minZ) * 0.54;
+    const maxElev = this.currentTrack.maxElevation;
     this.minimapDotScale = Math.max(1, span / 170);
     this.minimapCamera.left = -span;
     this.minimapCamera.right = span;
     this.minimapCamera.top = span;
     this.minimapCamera.bottom = -span;
-    this.minimapCamera.position.set(cx, 120, cz);
-    this.minimapCamera.lookAt(cx, 0, cz);
+    this.minimapCamera.position.set(cx, maxElev + 120, cz);
+    this.minimapCamera.lookAt(cx, maxElev, cz);
     this.minimapCamera.updateProjectionMatrix();
 
     // Sync car headlight, underglow & minimap dot scale with active track/theme
     for (const car of this.cars.values()) {
       car.setLightingState(this.currentTheme.headlightsOn, this.currentTheme.underglowOn);
-      car.setMinimapDotScale(this.minimapDotScale);
+      car.setMinimapDotScale(this.minimapDotScale, maxElev);
     }
   }
 
@@ -185,7 +224,7 @@ export class GameRenderer {
     if (!visual) {
       visual = new CarVisual(name, color, isLocal);
       visual.setLightingState(this.currentTheme.headlightsOn, this.currentTheme.underglowOn);
-      visual.setMinimapDotScale(this.minimapDotScale);
+      visual.setMinimapDotScale(this.minimapDotScale, this.currentTrack.maxElevation);
       this.scene.add(visual.root);
       this.cars.set(id, visual);
     } else {
@@ -261,18 +300,20 @@ export class GameRenderer {
       this.camera.up.set(0, 1, 0);
       this.camera.position.set(
         start.x + Math.cos(this.lobbyOrbitAngle) * radius,
-        16 + Math.sin(this.lobbyOrbitAngle * 0.7) * 3,
+        start.y + 16 + Math.sin(this.lobbyOrbitAngle * 0.7) * 3,
         start.z + Math.sin(this.lobbyOrbitAngle) * radius
       );
-      this.camera.lookAt(start.x, 3.5, start.z);
+      this.camera.lookAt(start.x, start.y + 3.5, start.z);
       this.skyMesh.position.copy(this.camera.position);
-      this.updateDirectionalShadowAnchor(start.x, start.z);
+      this.updateDirectionalShadowAnchor(start.x, start.y, start.z);
     } else {
       const cockpitVisual = activeCockpitId ? (this.cars.get(activeCockpitId) ?? null) : null;
       this.updateRaceCamera(dt, localCar, cockpitVisual);
       this.skyMesh.position.copy(this.camera.position);
-      this.updateDirectionalShadowAnchor(localCar.x, localCar.z);
+      this.updateDirectionalShadowAnchor(localCar.x, localCar.y ?? 0, localCar.z);
     }
+
+    this.updateRainSystem(dt, this.camera.position);
 
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -297,17 +338,69 @@ export class GameRenderer {
     }
   }
 
-  private updateDirectionalShadowAnchor(ax: number, az: number): void {
+  private updateRainSystem(dt: number, anchor: THREE.Vector3): void {
+    if (!this.currentTheme.isRainy) {
+      this.rainLines.visible = false;
+      return;
+    }
+    this.rainLines.visible = true;
+
+    const fallSpeed = 34 + this.currentTheme.rainIntensity * 14;
+    const windX = 5.5;
+    const windZ = 3.2;
+    const streakLen = 0.042;
+    const boxXZ = 90;
+    const halfXZ = boxXZ * 0.5;
+    const boxY = 34;
+
+    const pos = this.rainPositions;
+    const off = this.rainOffsets;
+
+    for (let i = 0; i < this.rainCount; i++) {
+      const i3 = i * 3;
+      off[i3] += windX * dt;
+      off[i3 + 1] -= fallSpeed * dt;
+      off[i3 + 2] += windZ * dt;
+
+      if (off[i3 + 1] < -6) {
+        off[i3 + 1] += boxY;
+        off[i3] = (Math.random() - 0.5) * boxXZ;
+        off[i3 + 2] = (Math.random() - 0.5) * boxXZ;
+      }
+      if (off[i3] > halfXZ) off[i3] -= boxXZ;
+      if (off[i3] < -halfXZ) off[i3] += boxXZ;
+      if (off[i3 + 2] > halfXZ) off[i3 + 2] -= boxXZ;
+      if (off[i3 + 2] < -halfXZ) off[i3 + 2] += boxXZ;
+
+      const x0 = anchor.x + off[i3];
+      const y0 = anchor.y + off[i3 + 1];
+      const z0 = anchor.z + off[i3 + 2];
+
+      const i6 = i * 6;
+      pos[i6] = x0;
+      pos[i6 + 1] = y0;
+      pos[i6 + 2] = z0;
+      pos[i6 + 3] = x0 - windX * streakLen;
+      pos[i6 + 4] = y0 + fallSpeed * streakLen;
+      pos[i6 + 5] = z0 - windZ * streakLen;
+    }
+
+    (this.rainLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  private updateDirectionalShadowAnchor(ax: number, ay: number, az: number): void {
     const [sx, sy, sz] = this.currentTheme.sunDirection;
     const dist = 125;
-    this.dirLight.position.set(ax + sx * dist, Math.max(40, sy * dist), az + sz * dist);
-    this.dirLight.target.position.set(ax, 0, az);
+    this.dirLight.position.set(ax + sx * dist, ay + Math.max(40, sy * dist), az + sz * dist);
+    this.dirLight.target.position.set(ax, ay, az);
     this.dirLight.target.updateMatrixWorld();
   }
 
   private updateRaceCamera(dt: number, car: CarKinematics, cockpitVisual: CarVisual | null): void {
     const fwdX = Math.sin(car.yaw);
     const fwdZ = Math.cos(car.yaw);
+    const carY = car.y ?? 0;
+    const slope = car.slope ?? 0;
 
     // Dynamic FOV boost with F1 speed (0..355 km/h) & ERS deploy
     const speedRatio = Math.min(1, Math.abs(car.speed) / 96);
@@ -334,23 +427,40 @@ export class GameRenderer {
       this.camera.up.set(0, 1, 0);
       const hoodZ = 0.92 * CAR_SCALE;
       const hoodY = 1.32 * CAR_SCALE;
-      desiredPos = new THREE.Vector3(car.x + fwdX * hoodZ, hoodY, car.z + fwdZ * hoodZ);
-      desiredLook = new THREE.Vector3(car.x + fwdX * 28, 1.05 * CAR_SCALE, car.z + fwdZ * 28);
+      desiredPos = new THREE.Vector3(
+        car.x + fwdX * hoodZ,
+        carY + hoodY + slope * hoodZ,
+        car.z + fwdZ * hoodZ
+      );
+      desiredLook = new THREE.Vector3(
+        car.x + fwdX * 28,
+        carY + 1.05 * CAR_SCALE + slope * 28,
+        car.z + fwdZ * 28
+      );
       this.smoothCamPos.copy(desiredPos);
       this.smoothCamLook.copy(desiredLook);
     } else if (this.cameraMode === 'overhead') {
       this.camera.up.set(0, 1, 0);
-      desiredPos = new THREE.Vector3(car.x - fwdX * 14, 34, car.z - fwdZ * 14);
-      desiredLook = new THREE.Vector3(car.x + fwdX * 10, 0, car.z + fwdZ * 10);
+      desiredPos = new THREE.Vector3(car.x - fwdX * 14, carY + 34, car.z - fwdZ * 14);
+      desiredLook = new THREE.Vector3(car.x + fwdX * 10, carY, car.z + fwdZ * 10);
       const t = 1 - Math.exp(-dt * 8);
       this.smoothCamPos.lerp(desiredPos, t);
       this.smoothCamLook.lerp(desiredLook, t);
     } else {
-      // Dynamic Chase Camera
+      // Dynamic Chase Camera (follows 3D elevation & slope, stays cleanly below 7.6m tunnel roof!)
       this.camera.up.set(0, 1, 0);
       const backDist = 9.4 + speedRatio * 1.8 + (car.isNitro ? 1.1 : 0);
-      desiredPos = new THREE.Vector3(car.x - fwdX * backDist, 4.25 + speedRatio * 0.4, car.z - fwdZ * backDist);
-      desiredLook = new THREE.Vector3(car.x + fwdX * 10, 1.45, car.z + fwdZ * 10);
+      const camHeightOffset = Math.min(5.2, Math.max(3.2, 4.25 + speedRatio * 0.4 - slope * backDist * 0.55));
+      desiredPos = new THREE.Vector3(
+        car.x - fwdX * backDist,
+        carY + camHeightOffset,
+        car.z - fwdZ * backDist
+      );
+      desiredLook = new THREE.Vector3(
+        car.x + fwdX * 10,
+        carY + 1.45 + slope * 10,
+        car.z + fwdZ * 10
+      );
       const tPos = 1 - Math.exp(-dt * 8.5);
       const tLook = 1 - Math.exp(-dt * 12);
       this.smoothCamPos.lerp(desiredPos, tPos);

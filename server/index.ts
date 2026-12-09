@@ -11,7 +11,9 @@ import {
   type RacePhase,
   type ServerToClientMessage,
 } from '../shared/types';
-import { getTrackData, segmentsIntersect } from '../shared/track';
+import { getTrackData, segmentsIntersect, TRACK_DEFINITIONS } from '../shared/track';
+import { THEMES } from '../shared/themes';
+import { F1_SPECS } from '../shared/vehicleSpecs';
 import {
   createPoseMatrix,
   extractForwardAxis,
@@ -65,8 +67,11 @@ function compactPlayer(p: PlayerState): PlayerState {
   return {
     ...p,
     x: r2(p.x),
+    y: r2(p.y ?? 0),
     z: r2(p.z),
     yaw: Math.round(p.yaw * 1000) / 1000,
+    slope: Math.round((p.slope ?? 0) * 1000) / 1000,
+    bank: Math.round((p.bank ?? 0) * 1000) / 1000,
     vx: r2(p.vx),
     vz: r2(p.vz),
     omega: r2(p.omega),
@@ -76,6 +81,9 @@ function compactPlayer(p: PlayerState): PlayerState {
     isBraking: p.isBraking,
     isHarvesting: p.isHarvesting ?? false,
     isUndersteering: p.isUndersteering ?? false,
+    isAquaplaning: p.isAquaplaning ?? false,
+    isOffTrack: p.isOffTrack ?? false,
+    isScrapingWall: p.isScrapingWall ?? false,
     isDrifting: false,
     isNitro: p.isNitro,
     nitroAmount: Math.round(p.nitroAmount),
@@ -125,8 +133,8 @@ let nextId = 1;
 let botCounter = 0;
 
 let config: RaceConfig = {
-  theme: 'night-neon',
-  trackId: 'neon-ring',
+  theme: 'night',
+  trackId: 'bahrain',
   totalLaps: 3,
 };
 
@@ -169,14 +177,17 @@ function ensureHostExists(): void {
 }
 
 function assignStartingGrid(): void {
-  const track = getTrackData(config.trackId);
+  const track = getTrackData(config.trackId, config.theme);
   let idx = 0;
   for (const p of players.values()) {
     const slot = track.startingGrid[idx % track.startingGrid.length];
     p.gridIndex = idx;
     p.x = slot.x;
+    p.y = slot.y;
     p.z = slot.z;
     p.yaw = slot.yaw;
+    p.slope = slot.slope;
+    p.bank = slot.bank;
     p.vx = 0;
     p.vz = 0;
     p.omega = 0;
@@ -186,6 +197,9 @@ function assignStartingGrid(): void {
     p.isBraking = false;
     p.isHarvesting = false;
     p.isUndersteering = false;
+    p.isAquaplaning = false;
+    p.isOffTrack = false;
+    p.isScrapingWall = false;
     p.isDrifting = false;
     p.isNitro = false;
     p.nitroAmount = 100;
@@ -281,7 +295,8 @@ function returnToLobby(): void {
  */
 function stepBots(dt: number, elapsedMs: number): void {
   if (phase !== 'racing' && phase !== 'finished') return;
-  const track = getTrackData(config.trackId);
+  const theme = THEMES[config.theme] ?? THEMES.night;
+  const track = getTrackData(config.trackId, config.theme);
   const samples = track.samples;
   const count = samples.length;
   const botEntries = Array.from(botStates.entries());
@@ -318,12 +333,12 @@ function stepBots(dt: number, elapsedMs: number): void {
 
     // Follow the exact physics-calculated centrifugal speed profile (track.targetSpeeds)!
     const targetIdx = (botAI.sampleIndex + 3) % count;
-    const lookSpeedIdx = (botAI.sampleIndex + 2) % count;
+    const lookSpeedIdx = (botAI.sampleIndex + 1) % count;
     const targetSample = samples[targetIdx];
 
     const safeLaneOffset = Math.max(
-      -track.halfWidth * 0.28,
-      Math.min(track.halfWidth * 0.28, botAI.laneOffset)
+      -targetSample.halfWidth * 0.28,
+      Math.min(targetSample.halfWidth * 0.28, botAI.laneOffset)
     );
     const tx = targetSample.x + targetSample.nx * safeLaneOffset;
     const tz = targetSample.z + targetSample.nz * safeLaneOffset;
@@ -336,37 +351,40 @@ function stepBots(dt: number, elapsedMs: number): void {
     while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
     while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
 
-    const steer = Math.max(-1, Math.min(1, angleDiff * 2.2));
+    const steer = Math.max(-1, Math.min(1, angleDiff * 2.5));
     p.steerAngle = steer;
 
     // During an impact knockback, autopilot yields to real Newton's laws of motion
     // so the struck bot visibly slides sideways, spins, and loses speed before recovering!
     const isStunned = botAI.impactSlideTimer > 0.35;
     const steerAuthority = isStunned ? 0.1 : botAI.impactSlideTimer > 0 ? 0.45 : 1.0;
-    const botYawRate = steer * 2.65 * steerAuthority;
+    const botYawRate = steer * 3.1 * steerAuthority;
     p.yaw += (botYawRate + p.omega) * dt;
     // Slower spin damping while sliding from impact so spin is clearly visible!
     const omegaDamp = isStunned ? 1.8 : 4.2;
     p.omega *= Math.exp(-omegaDamp * dt);
     if (Math.abs(p.omega) < 0.01) p.omega = 0;
 
-    // Physics speed target scaled by each bot's individual skill factor (0.88..0.98)
-    const botSkill = Math.min(0.99, Math.max(0.84, botAI.baseSpeed / 85));
+    // Physics speed target scaled by each bot's individual skill factor (0.98..1.08)
+    const botSkill = Math.min(1.08, Math.max(0.96, botAI.baseSpeed / 86));
     const physicsLimitV = Math.min(
       track.targetSpeeds[botAI.sampleIndex],
       track.targetSpeeds[lookSpeedIdx]
     );
     const useErs =
-      physicsLimitV > 82 &&
-      vFwd > 45 &&
-      p.nitroAmount > 18 &&
+      physicsLimitV > 66 &&
+      vFwd > 32 &&
+      p.nitroAmount > 14 &&
       botAI.impactSlideTimer <= 0;
     p.isNitro = useErs;
     if (useErs) {
-      p.nitroAmount = Math.max(0, p.nitroAmount - 7.0 * dt);
+      p.nitroAmount = Math.max(0, p.nitroAmount - 6.5 * dt);
     }
 
-    const targetSpeed = physicsLimitV * botSkill * (useErs ? 1.07 : 1.0);
+    const targetSpeed = Math.min(
+      F1_SPECS.maxForwardSpeedMs,
+      physicsLimitV * botSkill * (useErs ? 1.09 : 1.0)
+    );
     const prevBotV = vFwd;
 
     if (isStunned) {
@@ -377,26 +395,32 @@ function stepBots(dt: number, elapsedMs: number): void {
     } else if (targetSpeed < vFwd - 1.5) {
       p.isBraking = true;
       p.isHarvesting = p.nitroAmount < 100;
-      const brakeDecel = 13 + (vFwd / 90) * 11; // Smooth NFS-matched 1.3G..2.4G bot braking
+      const brakeDecel = (16.5 + (vFwd / 90) * 14.5) * theme.brakeGripMultiplier;
       vFwd = Math.max(targetSpeed, vFwd - brakeDecel * dt);
-      p.nitroAmount = Math.min(100, p.nitroAmount + 12.0 * dt);
+      p.nitroAmount = Math.min(100, p.nitroAmount + 15.0 * dt);
     } else {
       p.isBraking = false;
       p.isHarvesting = false;
-      const accelRate = Math.max(4.5, 16.5 - vFwd * 0.13) * (useErs ? 1.18 : 1.0);
+      const accelRate =
+        Math.max(6.2, 20.5 - vFwd * 0.145) *
+        (useErs ? 1.22 : 1.0) *
+        (0.72 + 0.28 * theme.tractionGripMultiplier);
       vFwd = Math.min(targetSpeed, vFwd + accelRate * dt);
       if (!useErs) {
-        p.nitroAmount = Math.min(100, p.nitroAmount + 0.6 * dt);
+        p.nitroAmount = Math.min(100, p.nitroAmount + 1.2 * dt);
       }
     }
 
     p.longG = Math.round(((vFwd - prevBotV) / (dt * 9.81)) * 10) / 10;
     p.latG = Math.round(((vFwd * botYawRate) / 9.81) * 10) / 10;
     p.isUndersteering = isStunned;
+    p.isAquaplaning = theme.isRainy && vFwd > 48 && Math.abs(steer) > 0.25;
     p.isDrifting = false;
 
-    // Low lateral grip during knockback lets the struck bot physically slide sideways!
-    const latGrip = isStunned ? 1.45 : botAI.impactSlideTimer > 0 ? 3.8 : 10.5;
+    // Low lateral grip during knockback or rain lets cars visibly slide sideways!
+    const latGrip =
+      (isStunned ? 1.45 : botAI.impactSlideTimer > 0 ? 3.8 : 13.0) *
+      theme.lateralDampingMultiplier;
     vSide *= Math.exp(-latGrip * dt);
 
     pose = createPoseMatrix(p.x, p.z, p.yaw);
@@ -409,6 +433,9 @@ function stepBots(dt: number, elapsedMs: number): void {
 
     const botBody = buildRigidCarBody(p.x, p.z, p.yaw, p.vx, p.vz, p.omega);
     const barrier = solveTrackBarrierCollision(botBody, track, botAI.sampleIndex);
+    p.y = barrier.trackInfo.surfaceY;
+    p.isOffTrack = barrier.trackInfo.isOffTrack;
+    p.isScrapingWall = false;
     if (barrier.hit) {
       p.x += barrier.pushX;
       p.z += barrier.pushZ;
@@ -420,8 +447,27 @@ function stepBots(dt: number, elapsedMs: number): void {
       }
     }
 
+    if (barrier.hit || barrier.scraping) {
+      const vTan = p.vx * barrier.tx + p.vz * barrier.tz;
+      const absVTan = Math.abs(vTan);
+      if (absVTan > 0.4) {
+        p.isScrapingWall = true;
+        const wallNormalN =
+          F1_SPECS.massKg * F1_SPECS.gravity * F1_SPECS.barrierBaseNormalFactor +
+          Math.min(10_000, barrier.penetration * 18_000);
+        const wallFrictionN =
+          F1_SPECS.barrierKineticMu * wallNormalN + F1_SPECS.barrierViscousDragNPerMs * absVTan;
+        const dvTan = Math.min(absVTan, (wallFrictionN / F1_SPECS.massKg) * dt) * Math.sign(vTan);
+        p.vx -= barrier.tx * dvTan;
+        p.vz -= barrier.tz * dvTan;
+      }
+    }
+
     const finalPose = createPoseMatrix(p.x, p.z, p.yaw);
     const fwd = extractForwardAxis(finalPose);
+    const botAlign = fwd.x * barrier.trackInfo.tx + fwd.z * barrier.trackInfo.tz;
+    p.slope = barrier.trackInfo.slope * botAlign;
+    p.bank = barrier.trackInfo.bank * (botAlign >= 0 ? 1 : -1);
     p.speed = p.vx * fwd.x + p.vz * fwd.z;
     p.wheelSpin += (p.speed * dt) / CAR_WHEEL_RADIUS;
 
@@ -549,7 +595,7 @@ wss.on('connection', (ws, req) => {
 
   const playerId = `p${nextId++}`;
   const defaultColor = CAR_COLORS[players.size % CAR_COLORS.length].hex;
-  const track = getTrackData(config.trackId);
+  const track = getTrackData(config.trackId, config.theme);
   const slot = track.startingGrid[players.size % track.startingGrid.length];
   const isFirstHuman = getPlayersArray().filter((p) => !p.isBot).length === 0;
 
@@ -562,8 +608,11 @@ wss.on('connection', (ws, req) => {
     ready: false,
     gridIndex: players.size,
     x: slot.x,
+    y: slot.y,
     z: slot.z,
     yaw: slot.yaw,
+    slope: slot.slope,
+    bank: slot.bank,
     vx: 0,
     vz: 0,
     omega: 0,
@@ -573,6 +622,9 @@ wss.on('connection', (ws, req) => {
     isBraking: false,
     isHarvesting: false,
     isUndersteering: false,
+    isAquaplaning: false,
+    isOffTrack: false,
+    isScrapingWall: false,
     isDrifting: false,
     isNitro: false,
     nitroAmount: 100,
@@ -625,9 +677,15 @@ wss.on('connection', (ws, req) => {
       }
       case 'update_config': {
         if (!player.isHost || phase !== 'lobby') return;
+        const nextTheme =
+          msg.config.theme && msg.config.theme in THEMES ? msg.config.theme : config.theme;
+        const nextTrack =
+          msg.config.trackId && msg.config.trackId in TRACK_DEFINITIONS
+            ? msg.config.trackId
+            : config.trackId;
         config = {
-          theme: msg.config.theme ?? config.theme,
-          trackId: msg.config.trackId ?? config.trackId,
+          theme: nextTheme,
+          trackId: nextTrack,
           totalLaps: Math.max(1, Math.min(5, msg.config.totalLaps ?? config.totalLaps)),
         };
         assignStartingGrid();
@@ -640,7 +698,7 @@ wss.on('connection', (ws, req) => {
         const botId = `bot${++botCounter}`;
         const botName = BOT_NAMES[(botCounter - 1) % BOT_NAMES.length];
         const botColor = CAR_COLORS[(players.size + 2) % CAR_COLORS.length].hex;
-        const slotB = getTrackData(config.trackId).startingGrid[players.size % 8];
+        const slotB = getTrackData(config.trackId, config.theme).startingGrid[players.size % 8];
 
         players.set(botId, {
           id: botId,
@@ -651,8 +709,11 @@ wss.on('connection', (ws, req) => {
           ready: true,
           gridIndex: players.size,
           x: slotB.x,
+          y: slotB.y,
           z: slotB.z,
           yaw: slotB.yaw,
+          slope: slotB.slope,
+          bank: slotB.bank,
           vx: 0,
           vz: 0,
           omega: 0,
@@ -662,6 +723,9 @@ wss.on('connection', (ws, req) => {
           isBraking: false,
           isHarvesting: false,
           isUndersteering: false,
+          isAquaplaning: false,
+          isOffTrack: false,
+          isScrapingWall: false,
           isDrifting: false,
           isNitro: false,
           nitroAmount: 100,
@@ -678,7 +742,7 @@ wss.on('connection', (ws, req) => {
         botStates.set(botId, {
           sampleIndex: 0,
           laneOffset: ((botCounter % 3) - 1) * 3.8,
-          baseSpeed: 76 + (botCounter % 4) * 3.2, // Realistic F1 pace: 274..308 km/h (+ERS up to ~345 km/h)
+          baseSpeed: 84 + (botCounter % 4) * 3.2, // Competitive F1 pace (skill 0.98..1.08, ERS up to 356 km/h)
           prevX: slotB.x,
           prevZ: slotB.z,
           impactSlideTimer: 0,
