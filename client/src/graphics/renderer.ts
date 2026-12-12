@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { THEMES, type ThemePalette } from '../../../shared/themes';
 import type { CarKinematics, ThemeId, TrackId } from '../../../shared/types';
-import { getTrackData, type TrackData } from '../../../shared/track';
+import { findClosestPointOnTrack, getTrackData, type TrackData } from '../../../shared/track';
 import { CAR_SCALE } from '../../../shared/physicsCollision';
 import { createSkyDomeMaterial, updateSkyDomeTheme } from './shaders';
 import { TrackSceneBuilder } from './trackMesh';
@@ -51,6 +51,8 @@ export class GameRenderer {
   private showRacingLine = true;
   private shakeIntensity = 0;
   private lobbyOrbitAngle = 0;
+  private tunnelLightBlend = 0;
+  private lastCameraSampleIndex: number | undefined = undefined;
   private smoothCamPos = new THREE.Vector3(0, 12, -25);
   private smoothCamLook = new THREE.Vector3(0, 2, 0);
   private readonly cockpitEye = new THREE.Vector3();
@@ -158,6 +160,8 @@ export class GameRenderer {
   public rebuildWorld(themeId: ThemeId, trackId: TrackId): void {
     this.currentTheme = THEMES[themeId] ?? THEMES.night;
     this.currentTrack = getTrackData(trackId, this.currentTheme.id);
+    this.tunnelLightBlend = 0;
+    this.lastCameraSampleIndex = undefined;
 
     // Update sky shader, fog, exposure & lighting
     updateSkyDomeTheme(this.skyMat, this.currentTheme);
@@ -313,7 +317,29 @@ export class GameRenderer {
       this.updateDirectionalShadowAnchor(localCar.x, localCar.y ?? 0, localCar.z);
     }
 
-    this.updateRainSystem(dt, this.camera.position);
+    let inRoofedTunnel = false;
+    let inClosedTunnel = false;
+    if (!isLobby && localCar) {
+      const closest = findClosestPointOnTrack(
+        this.currentTrack,
+        localCar.x,
+        localCar.z,
+        this.lastCameraSampleIndex
+      );
+      this.lastCameraSampleIndex = closest.sampleIndex;
+      inRoofedTunnel = closest.inTunnel;
+      inClosedTunnel = closest.inTunnel && this.currentTrack.tunnelOpenSide === 'none';
+    }
+
+    // Smoothly block outdoor sunlight/skylight inside fully enclosed tunnels (e.g. Monaco Tunnel Louis II)
+    const targetTunnelBlend = inClosedTunnel ? 1 : 0;
+    this.tunnelLightBlend += (targetTunnelBlend - this.tunnelLightBlend) * Math.min(1, dt * 8);
+    const dirScale = 1 - this.tunnelLightBlend * (this.currentTheme.isNight ? 0.65 : 0.88);
+    const hemiScale = 1 - this.tunnelLightBlend * (this.currentTheme.isNight ? 0.45 : 0.62);
+    this.dirLight.intensity = this.currentTheme.dirIntensity * dirScale;
+    this.hemiLight.intensity = this.currentTheme.hemiIntensity * hemiScale;
+
+    this.updateRainSystem(dt, this.camera.position, inRoofedTunnel);
 
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -338,8 +364,8 @@ export class GameRenderer {
     }
   }
 
-  private updateRainSystem(dt: number, anchor: THREE.Vector3): void {
-    if (!this.currentTheme.isRainy) {
+  private updateRainSystem(dt: number, anchor: THREE.Vector3, inTunnel = false): void {
+    if (!this.currentTheme.isRainy || inTunnel) {
       this.rainLines.visible = false;
       return;
     }
