@@ -8,13 +8,26 @@ import {
   createRoadTexture,
   createRunoffTexture,
 } from './shaders';
-
-const KERB_WIDTH = 1.25;
+import {
+  bankedY,
+  KERB_WIDTH,
+  TerrainField,
+  TrackSpatialIndex,
+} from './trackTerrain';
 
 type OffsetFn = (s: TrackSample) => number;
 
-function bankedY(s: TrackSample, lateralOffset: number, yOffset = 0): number {
-  return s.y + lateralOffset * Math.sin(s.bank) + yOffset;
+function finalizeInstancedMesh(inst: THREE.InstancedMesh, count: number): void {
+  inst.count = count;
+  inst.instanceMatrix.needsUpdate = true;
+  if (inst.instanceColor) {
+    inst.instanceColor.needsUpdate = true;
+  }
+  if (count > 0) {
+    inst.computeBoundingSphere();
+  }
+  // Prevent Three.js from frustum-culling distant track scenery using unit-mesh bounds at (0,0,0)
+  inst.frustumCulled = false;
 }
 
 /**
@@ -122,13 +135,15 @@ function buildVariableBarrierWall(
 }
 
 /**
- * Builds solid retaining walls from elevated roadbed & outer runoff edges down to baseY (-1.5m).
+ * Builds a sloped retaining embankment shoulder from the outer barrier edge smoothly into the 3D terrain.
  */
-function buildVariableEmbankmentSkirt(
+function buildTerrainStitchedEmbankment(
   track: TrackData,
   offsetFn: OffsetFn,
-  baseY: number,
-  flipSide: boolean
+  outwardSign: -1 | 1,
+  shoulderSpread: number,
+  terrain: TerrainField,
+  isViaduct: boolean
 ): THREE.BufferGeometry {
   const samples = track.samples;
   const count = samples.length;
@@ -137,13 +152,23 @@ function buildVariableEmbankmentSkirt(
 
   for (let i = 0; i <= count; i++) {
     const s = samples[i % count];
-    const off = offsetFn(s);
-    const x = s.x + s.nx * off;
-    const z = s.z + s.nz * off;
-    const topY = bankedY(s, off, 0.04);
-    positions.push(x, topY, z, x, baseY, z);
+    const topOff = offsetFn(s);
+    const botOff = topOff + outwardSign * (isViaduct ? 0.25 : shoulderSpread);
+
+    const topX = s.x + s.nx * topOff;
+    const topZ = s.z + s.nz * topOff;
+    const topY = bankedY(s, topOff, 0.03);
+
+    const botX = s.x + s.nx * botOff;
+    const botZ = s.z + s.nz * botOff;
+    const botY = isViaduct
+      ? topY - 1.55
+      : Math.min(topY - 2.6, terrain.sampleY(botX, botZ) - 2.4);
+
+    positions.push(topX, topY, topZ, botX, botY, botZ);
   }
 
+  const flipSide = outwardSign > 0;
   for (let i = 0; i < count; i++) {
     const a = i * 2;
     const b = a + 1;
@@ -210,15 +235,50 @@ function buildSegmentRibbon(
   return geo;
 }
 
-function isClearOfTrack(track: TrackData, x: number, z: number, extraMargin: number): boolean {
-  for (let i = 0; i < track.samples.length; i += 2) {
-    const s = track.samples[i];
-    const maxEdge = s.halfWidth + KERB_WIDTH + Math.max(s.runoffLeft, s.runoffRight) + extraMargin;
-    const dx = x - s.x;
-    const dz = z - s.z;
-    if (dx * dx + dz * dz < maxEdge * maxEdge) return false;
-  }
-  return true;
+/**
+ * Builds a watertight, bank-matched inverted-U portal end-cap at sample `s`
+ * sealing left jamb, right jamb, and top lintel between the inner opening and outer concrete shell.
+ */
+function buildTunnelPortalCap(
+  s: TrackSample,
+  outerL: number,
+  innerL: number,
+  innerR: number,
+  outerR: number,
+  yBot: number,
+  yCeil: number,
+  yTop: number
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  const addQuad = (o1: number, h1: number, o2: number, h2: number) => {
+    const base = positions.length / 3;
+    const x1 = s.x + s.nx * o1;
+    const z1 = s.z + s.nz * o1;
+    const x2 = s.x + s.nx * o2;
+    const z2 = s.z + s.nz * o2;
+    positions.push(
+      x1, bankedY(s, o1, h1), z1,
+      x2, bankedY(s, o2, h1), z2,
+      x2, bankedY(s, o2, h2), z2,
+      x1, bankedY(s, o1, h2), z1
+    );
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  // Left concrete jamb (full height from deep foundation to top of tunnel roof)
+  addQuad(outerL, yBot, innerL, yTop);
+  // Right concrete jamb (full height from deep foundation to top of tunnel roof)
+  addQuad(innerR, yBot, outerR, yTop);
+  // Top concrete lintel sealing the full roof slab thickness above the tunnel ceiling
+  addQuad(innerL, yCeil, innerR, yTop);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
 }
 
 export class TrackSceneBuilder {
@@ -235,31 +295,19 @@ export class TrackSceneBuilder {
 
     const env = track.environment;
     const b = track.bounds;
-    const centerX = (b.minX + b.maxX) * 0.5;
-    const centerZ = (b.minZ + b.maxZ) * 0.5;
     const trackSpan = Math.max(b.maxX - b.minX, b.maxZ - b.minZ);
 
     const leftWallCenter: OffsetFn = (s) => -(s.halfWidth + KERB_WIDTH + s.runoffLeft + 0.35);
     const rightWallCenter: OffsetFn = (s) => +(s.halfWidth + KERB_WIDTH + s.runoffRight + 0.35);
 
-    // 1. Dynamically sized biome ground plane centered on the circuit
-    const groundSize = Math.max(2400, trackSpan * 2.8);
+    // 0. Exact Track Spatial Index & Sculpted 3D Biome Terrain Mesh
+    const spatial = new TrackSpatialIndex(track);
     const groundTex = createGroundTexture(env, theme);
-    const rep = Math.round(groundSize / 48);
-    groundTex.repeat.set(rep, rep);
     this.disposables.push(groundTex);
-    const groundGeo = new THREE.PlaneGeometry(groundSize, groundSize);
-    groundGeo.rotateX(-Math.PI / 2);
-    const groundMat = new THREE.MeshStandardMaterial({
-      map: groundTex,
-      roughness: theme.isRainy ? 0.65 : 0.94,
-      metalness: theme.isRainy ? 0.12 : 0.03,
-    });
-    const ground = new THREE.Mesh(groundGeo, groundMat);
-    ground.position.set(centerX, -0.08, centerZ);
-    ground.receiveShadow = true;
-    this.group.add(ground);
-    this.disposables.push(groundGeo, groundMat);
+
+    const terrain = new TerrainField(track, theme, spatial, groundTex);
+    this.group.add(terrain.mesh, terrain.outerSkirtMesh);
+    this.disposables.push(...terrain.disposables);
 
     // 2. Variable-Width, 3D-Banked Asphalt Racing Surface Ribbon
     const roadTex = createRoadTexture(theme);
@@ -281,7 +329,7 @@ export class TrackSceneBuilder {
     this.group.add(roadMesh);
     this.disposables.push(roadGeo, roadMat);
 
-    // 2b. Nürburgring Caracciola-Karussell iconic concrete inner banking slabs!
+    // 2b. NÃ¼rburgring Caracciola-Karussell iconic concrete inner banking slabs!
     if (track.id === 'nurburgring') {
       this.buildKarussellConcreteSlabs(track, theme);
     }
@@ -412,34 +460,39 @@ export class TrackSceneBuilder {
     this.group.add(new THREE.Mesh(leftRailGeo, railMat), new THREE.Mesh(rightRailGeo, railMat));
     this.disposables.push(leftRailGeo, rightRailGeo, railMat);
 
-    // 4b. Retaining Wall Embankments for 3D elevated circuits
-    if (track.hasElevation) {
-      this.buildRoadEmbankments(track, theme, leftWallCenter, rightWallCenter);
-    }
+    // 4b. Terrain-Stitched Road Embankments (or Viaduct Girder + Grounded Concrete Piers for Neon Ring)
+    this.buildRoadEmbankments(track, theme, leftWallCenter, rightWallCenter, terrain);
 
     // 4c. 3D Enclosed Tunnel / Historic Overpass Structures (Monaco Louis II, Monza Oval, etc.)
     this.buildTunnelStructures(track, theme);
 
-    // 4d. Circuit-Specific Real-World Landmarks!
+    // 4d. Circuit-Specific Water & Night Lighting Features (no outer buildings or trees)
     if (track.id === 'bahrain') {
-      this.buildBahrainLandmarks(track, theme);
+      this.buildBahrainNightLights(track, theme);
     } else if (track.id === 'monaco') {
-      this.buildMonacoHarbor(track, theme);
+      this.buildMonacoHarbor(track, theme, spatial, terrain);
     } else if (track.id === 'interlagos') {
-      this.buildInterlagosLake(track, theme);
+      this.buildInterlagosLake(track, theme, spatial, terrain);
     }
 
-    // 5. Start / Finish Line & Gantry Arch
-    this.buildStartGantry(track, theme);
+    // 5. Start / Finish Line & Terrain-Grounded Gantry Arch
+    this.buildStartGantry(track, theme, leftWallCenter, rightWallCenter, terrain);
 
-    // 6. Physics-Calculated Braking Zones & 150/100/50m Distance Boards
-    this.buildBrakingZoneMarkers(track);
+    // 6. Physics-Calculated Braking Zones & Grounded 150/100/50m Distance Boards
+    this.buildBrakingZoneMarkers(track, spatial, terrain);
 
     // 7. Dynamic Green -> Yellow -> Red Asphalt Racing Line
     this.buildDynamicRacingLine(track);
 
-    // 8. Circuit-Authentic Floodlights, Forest / Desert / City Scenery & Grandstands
-    this.buildSceneryProps(track, theme);
+    // 8. Grounded, Track-Clear Floodlights & Natural Desert Outcrops (no outer trees or buildings)
+    this.buildSceneryProps(
+      track,
+      theme,
+      leftWallCenter,
+      rightWallCenter,
+      spatial,
+      terrain
+    );
   }
 
   private buildKarussellConcreteSlabs(track: TrackData, theme: ThemePalette): void {
@@ -466,7 +519,6 @@ export class TrackSceneBuilder {
     this.disposables.push(slabMat);
 
     for (const r of runs) {
-      // Inner banked concrete groove of Caracciola-Karussell
       const geo = buildSegmentRibbon(
         track,
         r.start,
@@ -488,44 +540,56 @@ export class TrackSceneBuilder {
     track: TrackData,
     theme: ThemePalette,
     leftWallCenter: OffsetFn,
-    rightWallCenter: OffsetFn
+    rightWallCenter: OffsetFn,
+    terrain: TerrainField
   ): void {
     const biome = track.environment.biome;
-    let baseHex = 0x7c7a72;
-    if (biome === 'desert-bahrain') baseHex = 0xa88659;
-    else if (biome === 'forest-nurburgring' || biome === 'bowl-interlagos' || biome === 'park-monza')
-      baseHex = 0x3b5836;
-    else if (biome === 'urban-neon') baseHex = 0x2b3242;
+    const isViaduct = biome === 'urban-neon';
+
+    let baseHex = 0x75726b;
+    if (biome === 'desert-bahrain') baseHex = 0xb08b5c;
+    else if (biome === 'forest-nurburgring') baseHex = 0x2f4d2d;
+    else if (biome === 'bowl-interlagos' || biome === 'park-monza' || biome === 'gp-apex')
+      baseHex = 0x3a5c36;
+    else if (biome === 'street-monaco') baseHex = 0x767470;
+    else if (isViaduct) baseHex = 0x3b4456;
 
     const col = new THREE.Color(baseHex);
-    if (theme.isNight) col.multiplyScalar(theme.isRainy ? 0.36 : 0.48);
-    else if (theme.isRainy) col.multiplyScalar(0.74);
+    if (theme.isNight) col.multiplyScalar(theme.isRainy ? 0.42 : 0.56);
+    else if (theme.isRainy) col.multiplyScalar(0.76);
 
     const skirtMat = new THREE.MeshStandardMaterial({
       color: col,
-      roughness: 0.9,
-      metalness: 0.06,
+      roughness: isViaduct ? 0.68 : 0.92,
+      metalness: isViaduct ? 0.18 : 0.04,
       side: THREE.DoubleSide,
     });
-    const leftSkirtGeo = buildVariableEmbankmentSkirt(
+
+    const shoulderSpread = biome === 'street-monaco' ? 2.4 : 4.6;
+    const leftSkirtGeo = buildTerrainStitchedEmbankment(
       track,
       (s) => leftWallCenter(s) - 0.35,
-      -1.5,
-      false
+      -1,
+      shoulderSpread,
+      terrain,
+      isViaduct
     );
-    const rightSkirtGeo = buildVariableEmbankmentSkirt(
+    const rightSkirtGeo = buildTerrainStitchedEmbankment(
       track,
       (s) => rightWallCenter(s) + 0.35,
-      -1.5,
-      true
+      1,
+      shoulderSpread,
+      terrain,
+      isViaduct
     );
     const underDeckGeo = buildVariableTrackRibbon(
       track,
       (s) => leftWallCenter(s) - 0.35,
       (s) => rightWallCenter(s) + 0.35,
-      -0.4,
+      isViaduct ? -1.55 : -0.45,
       0.02
     );
+
     const leftSkirt = new THREE.Mesh(leftSkirtGeo, skirtMat);
     const rightSkirt = new THREE.Mesh(rightSkirtGeo, skirtMat);
     const underDeck = new THREE.Mesh(underDeckGeo, skirtMat);
@@ -533,6 +597,71 @@ export class TrackSceneBuilder {
     rightSkirt.receiveShadow = true;
     this.group.add(leftSkirt, rightSkirt, underDeck);
     this.disposables.push(leftSkirtGeo, rightSkirtGeo, underDeckGeo, skirtMat);
+
+    // Concrete viaduct support piers grounding the elevated highway on Neon Ring!
+    if (isViaduct) {
+      const samples = track.samples;
+      const pierIndices: number[] = [];
+      let lastS = -999;
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        if (s.inTunnel) continue;
+        if (s.s - lastS >= 28 && s.y > 2.3) {
+          pierIndices.push(i);
+          lastS = s.s;
+        }
+      }
+
+      if (pierIndices.length > 0) {
+        const pierMat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(0x465064).multiplyScalar(theme.isNight ? 0.65 : 0.95),
+          roughness: 0.72,
+          metalness: 0.16,
+        });
+        const colGeo = new THREE.BoxGeometry(2.6, 1, 2.2);
+        const capGeo = new THREE.BoxGeometry(14.5, 1.15, 2.8);
+        const colInst = new THREE.InstancedMesh(colGeo, pierMat, pierIndices.length * 2);
+        const capInst = new THREE.InstancedMesh(capGeo, pierMat, pierIndices.length);
+        const dummy = new THREE.Object3D();
+        let colCount = 0;
+        let capCount = 0;
+
+        for (const idx of pierIndices) {
+          const s = samples[idx];
+          const yaw = Math.atan2(s.tx, s.tz);
+          const deckBottom = s.y - 1.45;
+
+          // Crosshead cap beam underneath viaduct deck
+          dummy.position.set(s.x, deckBottom - 0.55, s.z);
+          dummy.rotation.set(0, yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          capInst.setMatrixAt(capCount++, dummy.matrix);
+
+          // Twin vertical support columns grounded deep into the city floor
+          for (const side of [-1, 1]) {
+            const off = side * 5.2;
+            const px = s.x + s.nx * off;
+            const pz = s.z + s.nz * off;
+            const groundY = terrain.sampleY(px, pz) - 1.0;
+            const topY = deckBottom - 0.8;
+            const h = topY - groundY;
+            if (h <= 0.4) continue;
+
+            dummy.position.set(px, groundY + h * 0.5, pz);
+            dummy.rotation.set(0, yaw, 0);
+            dummy.scale.set(1, h, 1);
+            dummy.updateMatrix();
+            colInst.setMatrixAt(colCount++, dummy.matrix);
+          }
+        }
+
+        finalizeInstancedMesh(colInst, colCount);
+        finalizeInstancedMesh(capInst, capCount);
+        this.group.add(colInst, capInst);
+        this.disposables.push(pierMat, colGeo, capGeo);
+      }
+    }
   }
 
   private buildTunnelStructures(track: TrackData, theme: ThemePalette): void {
@@ -553,21 +682,28 @@ export class TrackSceneBuilder {
     if (runs.length === 0) return;
 
     const tunnelH = 7.6;
+    const roofThickness = 2.6;
+    const wallThickness = 1.25;
+    const innerBottomY = -0.65;
+    const outerBottomY = -7.5;
     const innerLeft: OffsetFn = (s) => -(s.halfWidth + KERB_WIDTH + s.runoffLeft + 0.7);
     const innerRight: OffsetFn = (s) => +(s.halfWidth + KERB_WIDTH + s.runoffRight + 0.7);
-    const outerLeft: OffsetFn = (s) => innerLeft(s) - 1.2;
-    const outerRight: OffsetFn = (s) => innerRight(s) + 1.2;
+    const outerLeft: OffsetFn = (s) => innerLeft(s) - wallThickness;
+    const outerRight: OffsetFn = (s) => innerRight(s) + wallThickness;
 
-    const concreteMat = new THREE.MeshStandardMaterial({
-      color: 0x3b414c,
-      roughness: 0.84,
-      metalness: 0.12,
+    const shellDim = theme.isNight ? (theme.isRainy ? 0.52 : 0.68) : theme.isRainy ? 0.82 : 1.0;
+
+    // Darker architectural concrete inside the tunnel so daylight feels genuinely blocked like real Monaco Louis II
+    const innerConcreteMat = new THREE.MeshStandardMaterial({
+      color: 0x2a2f39,
+      roughness: 0.88,
+      metalness: 0.08,
       side: THREE.DoubleSide,
     });
-    const hotelMat = new THREE.MeshStandardMaterial({
-      color: theme.isNight ? 0x262c3b : 0xd8cfc0,
-      roughness: 0.72,
-      metalness: 0.12,
+    const outerConcreteMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0x525864).multiplyScalar(shellDim),
+      roughness: 0.82,
+      metalness: 0.1,
       side: THREE.DoubleSide,
     });
     const wallStripeMat = new THREE.MeshBasicMaterial({
@@ -575,45 +711,78 @@ export class TrackSceneBuilder {
       side: THREE.DoubleSide,
     });
     const ceilLightMat = new THREE.MeshBasicMaterial({
-      color: 0xfff4d6,
+      color: 0xfff5db,
     });
-    const portalMat = new THREE.MeshStandardMaterial({
-      color: 0x262c38,
+    const portalTrimMat = new THREE.MeshStandardMaterial({
+      color: 0x1e2430,
       roughness: 0.55,
-      metalness: 0.4,
+      metalness: 0.35,
+      side: THREE.DoubleSide,
     });
     const portalSignTex = this.createTunnelPortalTexture(track.tunnelLabel, '#131926', '#ffd166');
     const portalSignMat = new THREE.MeshBasicMaterial({ map: portalSignTex, side: THREE.DoubleSide });
     this.disposables.push(
-      concreteMat,
-      hotelMat,
+      innerConcreteMat,
+      outerConcreteMat,
       wallStripeMat,
       ceilLightMat,
-      portalMat,
+      portalTrimMat,
       portalSignTex,
       portalSignMat
     );
 
-    const pillarGeo = new THREE.BoxGeometry(1.15, tunnelH, 1.35);
-    const lightFixtureGeo = new THREE.BoxGeometry(0.95, 0.22, 4.6);
-    const portalSignGeo = new THREE.PlaneGeometry(12.2, 1.55);
-    this.disposables.push(pillarGeo, lightFixtureGeo, portalSignGeo);
+    const pillarGeo = new THREE.BoxGeometry(0.55, tunnelH + 0.6, 0.95);
+    const openSidePillarGeo = new THREE.BoxGeometry(1.15, tunnelH + 0.6, 1.35);
+    const ribGeo = new THREE.BoxGeometry(1, 0.36, 0.65);
+    const lightFixtureGeo = new THREE.BoxGeometry(0.52, 0.18, 4.8);
+    const portalSignGeo = new THREE.PlaneGeometry(11.6, 1.5);
+    this.disposables.push(pillarGeo, openSidePillarGeo, ribGeo, lightFixtureGeo, portalSignGeo);
 
     const openSide = track.tunnelOpenSide;
+
+    const addTunnelMesh = (
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      castShadow = true
+    ): void => {
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = castShadow;
+      mesh.receiveShadow = true;
+      this.group.add(mesh);
+      this.disposables.push(geo);
+    };
 
     for (const run of runs) {
       const s0 = run.start;
       const s1 = Math.min(count - 1, run.end + 1);
 
+      // 1. Left inner & outer tunnel walls
       if (openSide === 'left') {
-        const leftLowerGeo = buildSegmentRibbon(track, s0, s1, innerLeft, 0, innerLeft, 1.9, true);
-        const leftUpperGeo = buildSegmentRibbon(track, s0, s1, innerLeft, tunnelH - 1.5, innerLeft, tunnelH, true);
-        this.group.add(new THREE.Mesh(leftLowerGeo, concreteMat), new THREE.Mesh(leftUpperGeo, concreteMat));
-        this.disposables.push(leftLowerGeo, leftUpperGeo);
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, innerLeft, innerBottomY, innerLeft, 1.9, true),
+          innerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, innerLeft, tunnelH - 1.5, innerLeft, tunnelH + 0.08, true),
+          innerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, outerLeft, outerBottomY, outerLeft, 1.9, true),
+          outerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, outerLeft, tunnelH - 1.5, outerLeft, tunnelH + roofThickness, true),
+          outerConcreteMat
+        );
       } else {
-        const leftWallGeo = buildSegmentRibbon(track, s0, s1, innerLeft, 0, innerLeft, tunnelH, true);
-        this.group.add(new THREE.Mesh(leftWallGeo, concreteMat));
-        this.disposables.push(leftWallGeo);
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, innerLeft, innerBottomY, innerLeft, tunnelH + 0.08, true),
+          innerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, outerLeft, outerBottomY, outerLeft, tunnelH + roofThickness, true),
+          outerConcreteMat
+        );
       }
       const leftStripeGeo = buildSegmentRibbon(
         track,
@@ -628,15 +797,33 @@ export class TrackSceneBuilder {
       this.group.add(new THREE.Mesh(leftStripeGeo, wallStripeMat));
       this.disposables.push(leftStripeGeo);
 
+      // 2. Right inner & outer tunnel walls
       if (openSide === 'right') {
-        const rightLowerGeo = buildSegmentRibbon(track, s0, s1, innerRight, 0, innerRight, 1.9, true);
-        const rightUpperGeo = buildSegmentRibbon(track, s0, s1, innerRight, tunnelH - 1.5, innerRight, tunnelH, true);
-        this.group.add(new THREE.Mesh(rightLowerGeo, concreteMat), new THREE.Mesh(rightUpperGeo, concreteMat));
-        this.disposables.push(rightLowerGeo, rightUpperGeo);
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, innerRight, innerBottomY, innerRight, 1.9, true),
+          innerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, innerRight, tunnelH - 1.5, innerRight, tunnelH + 0.08, true),
+          innerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, outerRight, outerBottomY, outerRight, 1.9, true),
+          outerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, outerRight, tunnelH - 1.5, outerRight, tunnelH + roofThickness, true),
+          outerConcreteMat
+        );
       } else {
-        const rightWallGeo = buildSegmentRibbon(track, s0, s1, innerRight, 0, innerRight, tunnelH, true);
-        this.group.add(new THREE.Mesh(rightWallGeo, concreteMat));
-        this.disposables.push(rightWallGeo);
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, innerRight, innerBottomY, innerRight, tunnelH + 0.08, true),
+          innerConcreteMat
+        );
+        addTunnelMesh(
+          buildSegmentRibbon(track, s0, s1, outerRight, outerBottomY, outerRight, tunnelH + roofThickness, true),
+          outerConcreteMat
+        );
       }
       const rightStripeGeo = buildSegmentRibbon(
         track,
@@ -651,204 +838,169 @@ export class TrackSceneBuilder {
       this.group.add(new THREE.Mesh(rightStripeGeo, wallStripeMat));
       this.disposables.push(rightStripeGeo);
 
-      const ceilingGeo = buildSegmentRibbon(track, s0, s1, outerLeft, tunnelH, outerRight, tunnelH, true);
-      const roofTopGeo = buildSegmentRibbon(track, s0, s1, outerLeft, tunnelH + 8.0, outerRight, tunnelH + 8.0, true);
-      const outerSideL = buildSegmentRibbon(track, s0, s1, outerLeft, tunnelH, outerLeft, tunnelH + 8.0, true);
-      const outerSideR = buildSegmentRibbon(track, s0, s1, outerRight, tunnelH, outerRight, tunnelH + 8.0, true);
-      this.group.add(
-        new THREE.Mesh(ceilingGeo, concreteMat),
-        new THREE.Mesh(roofTopGeo, hotelMat),
-        new THREE.Mesh(outerSideL, hotelMat),
-        new THREE.Mesh(outerSideR, hotelMat)
+      // 3. Solid inner ceiling & outer concrete roof deck (overlaps inner walls cleanly so zero light leaks!)
+      addTunnelMesh(
+        buildSegmentRibbon(
+          track,
+          s0,
+          s1,
+          (s) => innerLeft(s) - 0.12,
+          tunnelH,
+          (s) => innerRight(s) + 0.12,
+          tunnelH,
+          true
+        ),
+        innerConcreteMat
       );
-      this.disposables.push(ceilingGeo, roofTopGeo, outerSideL, outerSideR);
+      addTunnelMesh(
+        buildSegmentRibbon(
+          track,
+          s0,
+          s1,
+          outerLeft,
+          tunnelH + roofThickness,
+          outerRight,
+          tunnelH + roofThickness,
+          true
+        ),
+        outerConcreteMat
+      );
 
-      const lightStride = Math.max(8, Math.ceil((s1 - s0 + 1) / 5));
-      for (let idx = s0; idx <= s1; idx += 2) {
+      // 4. Interior structural ribs, wall pilasters, dual-row ceiling light fixtures & point lights
+      const runLen = Math.max(1, s1 - s0);
+      const targetLights = Math.max(2, Math.min(8, Math.round(runLen / 4)));
+      const lightStep = runLen / (targetLights + 1);
+      const lightIndices = new Set<number>();
+      for (let k = 1; k <= targetLights; k++) {
+        lightIndices.add(Math.round(s0 + k * lightStep));
+      }
+
+      for (let idx = s0; idx <= s1; idx++) {
         const s = samples[idx % count];
         const yaw = Math.atan2(s.tx, s.tz);
+        const pitch = -Math.asin(Math.max(-0.3, Math.min(0.3, s.slope)));
+        const iL = innerLeft(s);
+        const iR = innerRight(s);
+        const midOff = (iL + iR) * 0.5;
+        const innerSpan = iR - iL;
 
-        if (openSide === 'right' || openSide === 'none') {
-          const rOff = innerRight(s) + 0.45;
-          const pillarR = new THREE.Mesh(pillarGeo, concreteMat);
-          pillarR.position.set(s.x + s.nx * rOff, bankedY(s, rOff, tunnelH * 0.5), s.z + s.nz * rOff);
+        if ((idx - s0) % 2 === 0 && idx > s0 && idx < s1) {
+          // Wall structural pilasters (flush with closed walls, full columns on open gallery side)
+          const rOff = openSide === 'right' ? iR + 0.45 : iR - 0.12;
+          const pillarR = new THREE.Mesh(
+            openSide === 'right' ? openSidePillarGeo : pillarGeo,
+            innerConcreteMat
+          );
+          pillarR.position.set(s.x + s.nx * rOff, bankedY(s, rOff, tunnelH * 0.5 - 0.15), s.z + s.nz * rOff);
           pillarR.rotation.y = yaw;
           this.group.add(pillarR);
-        }
-        if (openSide === 'left' || openSide === 'none') {
-          const lOff = innerLeft(s) - 0.45;
-          const pillarL = new THREE.Mesh(pillarGeo, concreteMat);
-          pillarL.position.set(s.x + s.nx * lOff, bankedY(s, lOff, tunnelH * 0.5), s.z + s.nz * lOff);
+
+          const lOff = openSide === 'left' ? iL - 0.45 : iL + 0.12;
+          const pillarL = new THREE.Mesh(
+            openSide === 'left' ? openSidePillarGeo : pillarGeo,
+            innerConcreteMat
+          );
+          pillarL.position.set(s.x + s.nx * lOff, bankedY(s, lOff, tunnelH * 0.5 - 0.15), s.z + s.nz * lOff);
           pillarL.rotation.y = yaw;
           this.group.add(pillarL);
+
+          // Overhead ceiling cross-rib connecting left and right pilasters
+          const rib = new THREE.Mesh(ribGeo, innerConcreteMat);
+          rib.scale.set(innerSpan + 0.2, 1, 1);
+          rib.position.set(s.x + s.nx * midOff, bankedY(s, midOff, tunnelH - 0.18), s.z + s.nz * midOff);
+          rib.rotation.order = 'YXZ';
+          rib.rotation.y = yaw;
+          rib.rotation.x = pitch;
+          rib.rotation.z = -s.bank;
+          this.group.add(rib);
         }
 
-        const lightBar = new THREE.Mesh(lightFixtureGeo, ceilLightMat);
-        lightBar.position.set(s.x, s.y + tunnelH - 0.14, s.z);
-        lightBar.rotation.order = 'YXZ';
-        lightBar.rotation.y = yaw;
-        lightBar.rotation.x = -Math.asin(Math.max(-0.3, Math.min(0.3, s.slope)));
-        this.group.add(lightBar);
+        // Dual-row overhead ceiling light strips (authentic Monaco Tunnel Louis II ceiling lighting!)
+        if ((idx - s0) % 2 === 1 && idx < s1) {
+          const lightSpread = Math.min(3.2, innerSpan * 0.22);
+          for (const sideSign of [-1, 1]) {
+            const lLat = midOff + sideSign * lightSpread;
+            const lightBar = new THREE.Mesh(lightFixtureGeo, ceilLightMat);
+            lightBar.position.set(
+              s.x + s.nx * lLat,
+              bankedY(s, lLat, tunnelH - 0.12),
+              s.z + s.nz * lLat
+            );
+            lightBar.rotation.order = 'YXZ';
+            lightBar.rotation.y = yaw;
+            lightBar.rotation.x = pitch;
+            lightBar.rotation.z = -s.bank;
+            this.group.add(lightBar);
+          }
+        }
 
-        if ((idx - s0) % lightStride === 2) {
-          const pl = new THREE.PointLight(0xffdfb0, 26, 40, 1.5);
-          pl.position.set(s.x, s.y + tunnelH - 1.0, s.z);
+        if (lightIndices.has(idx)) {
+          const pl = new THREE.PointLight(0xffe4b8, 38, 60, 1.35);
+          pl.position.set(s.x + s.nx * midOff, bankedY(s, midOff, tunnelH - 1.15), s.z + s.nz * midOff);
           this.group.add(pl);
         }
       }
 
+      // 5. Watertight bank-matched entry & exit portal end-caps + TUNNEL label signs
       for (const endSampleIdx of [s0, s1]) {
         const s = samples[endSampleIdx % count];
         const yaw = Math.atan2(s.tx, s.tz);
-        const spanW = outerRight(s) - outerLeft(s) + 1.2;
-        const portalBeamGeo = new THREE.BoxGeometry(spanW, 1.9, 1.8);
-        this.disposables.push(portalBeamGeo);
+        const iL = innerLeft(s);
+        const iR = innerRight(s);
+        const oL = outerLeft(s);
+        const oR = outerRight(s);
+        const midOff = (iL + iR) * 0.5;
+        const isEntry = endSampleIdx === s0;
 
-        const portal = new THREE.Group();
-        portal.position.set(s.x, s.y, s.z);
-        portal.rotation.y = yaw;
+        // Watertight concrete portal facade sealing the full outer-to-inner shell thickness
+        const capGeo = buildTunnelPortalCap(
+          s,
+          oL,
+          iL,
+          iR,
+          oR,
+          outerBottomY,
+          tunnelH,
+          tunnelH + roofThickness
+        );
+        addTunnelMesh(capGeo, portalTrimMat, true);
 
-        const beam = new THREE.Mesh(portalBeamGeo, portalMat);
-        beam.position.set(0, tunnelH + 0.85, 0);
-        portal.add(beam);
-
+        // Portal name sign mounted cleanly on the outer face of the lintel
+        const faceSign = isEntry ? -1 : 1;
         const sign = new THREE.Mesh(portalSignGeo, portalSignMat);
-        sign.position.set(0, tunnelH + 0.85, endSampleIdx === s0 ? -0.95 : 0.95);
-        if (endSampleIdx === s0) sign.rotation.y = Math.PI;
-        portal.add(sign);
-
-        this.group.add(portal);
+        sign.position.set(
+          s.x + s.nx * midOff + s.tx * faceSign * 0.14,
+          bankedY(s, midOff, tunnelH + roofThickness * 0.5),
+          s.z + s.nz * midOff + s.tz * faceSign * 0.14
+        );
+        sign.rotation.order = 'YXZ';
+        sign.rotation.y = isEntry ? yaw + Math.PI : yaw;
+        sign.rotation.z = isEntry ? s.bank : -s.bank;
+        this.group.add(sign);
       }
     }
   }
 
   /**
-   * Authentic Bahrain International Circuit (Sakhir) landmarks:
-   * - Iconic Sakhir VIP Tower (tall white sculpted spire with illuminated night glass rings)
-   * - Main Grandstand with white desert-sail tensile canopy roofs along the pit straight
-   * - Modern F1 Pit Lane & Team Garages on the inside of the Start/Finish straight
-   * - Sakhir Desert Stadium Floodlight illumination on the pit straight at night!
+   * Warm stadium floodlight pools along Bahrain's Start/Finish straight during Night / Night-Rain.
    */
-  private buildBahrainLandmarks(track: TrackData, theme: ThemePalette): void {
+  private buildBahrainNightLights(track: TrackData, theme: ThemePalette): void {
+    if (!theme.isNight) return;
     const start = track.samples[0];
-    const dim = theme.isNight ? 0.78 : theme.isRainy ? 0.86 : 1.0;
-
-    const whiteArchMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xf1f4f8).multiplyScalar(dim),
-      roughness: 0.42,
-      metalness: 0.18,
-    });
-    const glassMat = new THREE.MeshStandardMaterial({
-      color: theme.isNight ? 0x1d3557 : 0x457b9d,
-      emissive: theme.isNight ? 0x1e4e79 : 0x000000,
-      emissiveIntensity: theme.isNight ? 0.75 : 0,
-      roughness: 0.18,
-      metalness: 0.72,
-    });
-    const redAccentMat = new THREE.MeshStandardMaterial({
-      color: 0xd91f26,
-      emissive: theme.isNight ? 0x801216 : 0x000000,
-      emissiveIntensity: theme.isNight ? 0.65 : 0,
-      roughness: 0.45,
-    });
-    const canopyMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(0xfafcff).multiplyScalar(dim),
-      roughness: 0.52,
-      side: THREE.DoubleSide,
-    });
-    this.disposables.push(whiteArchMat, glassMat, redAccentMat, canopyMat);
-
-    // 1. Iconic Sakhir VIP Tower (located on the east/right paddock side of the main straight)
-    const towerX = 56;
-    const towerZ = start.z - 190;
-    if (isClearOfTrack(track, towerX, towerZ, 12)) {
-      const tower = new THREE.Group();
-      tower.position.set(towerX, start.y - 0.5, towerZ);
-
-      const baseGeo = new THREE.CylinderGeometry(11, 14, 14, 12);
-      const midGeo = new THREE.CylinderGeometry(8.5, 11, 22, 12);
-      const upperGeo = new THREE.CylinderGeometry(6.8, 9.2, 20, 12);
-      const crownGeo = new THREE.ConeGeometry(8.5, 16, 12);
-      const ringGeo = new THREE.TorusGeometry(9.6, 0.55, 8, 24);
-      ringGeo.rotateX(Math.PI / 2);
-      this.disposables.push(baseGeo, midGeo, upperGeo, crownGeo, ringGeo);
-
-      const base = new THREE.Mesh(baseGeo, whiteArchMat);
-      base.position.y = 7;
-      const mid = new THREE.Mesh(midGeo, glassMat);
-      mid.position.set(1.2, 24, 0);
-      mid.rotation.z = -0.05;
-      const upper = new THREE.Mesh(upperGeo, whiteArchMat);
-      upper.position.set(2.4, 44, 0);
-      upper.rotation.z = -0.04;
-      const crown = new THREE.Mesh(crownGeo, glassMat);
-      crown.position.set(3.2, 61, 0);
-      const ring1 = new THREE.Mesh(ringGeo, redAccentMat);
-      ring1.position.set(1.2, 34, 0);
-      const ring2 = new THREE.Mesh(ringGeo, redAccentMat);
-      ring2.scale.setScalar(0.84);
-      ring2.position.set(2.4, 53, 0);
-
-      tower.add(base, mid, upper, crown, ring1, ring2);
-      this.group.add(tower);
-    }
-
-    // 2. Bahrain Main Grandstand with Iconic White Desert-Sail Tensile Canopies (west/left of Pit Straight!)
-    const standGeo = new THREE.BoxGeometry(16, 11, 220);
-    const tierGeo = new THREE.BoxGeometry(8, 5, 218);
-    const tentGeo = new THREE.ConeGeometry(16, 8.5, 4);
-    this.disposables.push(standGeo, tierGeo, tentGeo);
-
-    const grandX = -32;
-    const grandZ = start.z - 120;
-    if (isClearOfTrack(track, grandX, grandZ, 6)) {
-      const stand = new THREE.Group();
-      stand.position.set(grandX, start.y, grandZ);
-      const body = new THREE.Mesh(standGeo, whiteArchMat);
-      body.position.set(-4, 5.5, 0);
-      const seats = new THREE.Mesh(tierGeo, redAccentMat);
-      seats.position.set(3, 3.2, 0);
-      stand.add(body, seats);
-
-      // 8 peaked white tensile sail canopies along the roof
-      for (let k = -3.5; k <= 3.5; k += 1) {
-        const sail = new THREE.Mesh(tentGeo, canopyMat);
-        sail.position.set(-1, 14.5, k * 28);
-        sail.rotation.y = Math.PI / 4;
-        stand.add(sail);
-      }
-      this.group.add(stand);
-    }
-
-    // 3. F1 Pit Garage Complex (east/right of Start/Finish straight)
-    const pitGeo = new THREE.BoxGeometry(14, 7.5, 190);
-    const pitGlassGeo = new THREE.BoxGeometry(14.3, 2.4, 186);
-    this.disposables.push(pitGeo, pitGlassGeo);
-    const pitX = 28;
-    const pitZ = start.z - 110;
-    if (isClearOfTrack(track, pitX, pitZ, 4)) {
-      const pit = new THREE.Group();
-      pit.position.set(pitX, start.y, pitZ);
-      const pitBox = new THREE.Mesh(pitGeo, whiteArchMat);
-      pitBox.position.y = 3.75;
-      const pitWin = new THREE.Mesh(pitGlassGeo, glassMat);
-      pitWin.position.y = 5.4;
-      pit.add(pitBox, pitWin);
-      this.group.add(pit);
-    }
-
-    // 4. Warm Stadium Floodlight Pools on Start/Finish & Turn 1 during Night / Night-Rain!
-    if (theme.isNight) {
-      const floodZPositions = [start.z + 60, start.z - 60, start.z - 220, start.z - 450];
-      for (const fz of floodZPositions) {
-        const pl = new THREE.PointLight(0xfff2dc, theme.isRainy ? 55 : 70, 120, 1.35);
-        pl.position.set(0, start.y + 22, fz);
-        this.group.add(pl);
-      }
+    const floodZPositions = [start.z + 60, start.z - 60, start.z - 220, start.z - 450];
+    for (const fz of floodZPositions) {
+      const pl = new THREE.PointLight(0xfff2dc, theme.isRainy ? 55 : 70, 130, 1.35);
+      pl.position.set(0, start.y + 22, fz);
+      this.group.add(pl);
     }
   }
 
-  private buildMonacoHarbor(track: TrackData, theme: ThemePalette): void {
+  private buildMonacoHarbor(
+    track: TrackData,
+    theme: ThemePalette,
+    spatial: TrackSpatialIndex,
+    terrain: TerrainField
+  ): void {
     const b = track.bounds;
     const cx = (b.minX + b.maxX) * 0.5;
     const cz = (b.minZ + b.maxZ) * 0.5;
@@ -856,11 +1008,14 @@ export class TrackSceneBuilder {
     const waterColor = theme.isNight
       ? theme.isRainy
         ? 0x071321
-        : 0x0a1c33
+        : 0x0b223e
       : theme.isRainy
         ? 0x2a4e64
         : 0x0d72a6;
-    const waterGeo = new THREE.PlaneGeometry(1800, 1400);
+
+    // Water sits cleanly at y = 0.25m; land terrain stays >= 1.35m everywhere on land,
+    // so water appears ONLY in the carved Port Hercule harbor & Mediterranean Sea!
+    const waterGeo = new THREE.PlaneGeometry(3400, 2600);
     waterGeo.rotateX(-Math.PI / 2);
     const waterMat = new THREE.MeshStandardMaterial({
       color: waterColor,
@@ -868,7 +1023,7 @@ export class TrackSceneBuilder {
       metalness: 0.62,
     });
     const water = new THREE.Mesh(waterGeo, waterMat);
-    water.position.set(cx + 220, 0.2, cz + 460);
+    water.position.set(cx + 380, 0.25, cz + 680);
     water.receiveShadow = true;
     this.group.add(water);
     this.disposables.push(waterGeo, waterMat);
@@ -880,19 +1035,22 @@ export class TrackSceneBuilder {
     this.disposables.push(hullMat, deckMat, hullGeo, cabinGeo);
 
     const yachtSpots: Array<[number, number, number]> = [
-      [140, 480, 0.35],
-      [215, 455, 0.25],
-      [285, 485, 0.55],
-      [355, 445, 0.45],
-      [85, 535, 0.15],
-      [430, 485, 0.65],
-      [560, 410, 0.8],
-      [675, 290, 1.05],
+      [115, 505, 0.25],
+      [195, 495, 0.35],
+      [275, 520, 0.45],
+      [355, 485, 0.55],
+      [65, 565, 0.15],
+      [445, 505, 0.65],
+      [565, 445, 0.8],
+      [690, 320, 1.05],
+      [170, 585, 0.22],
+      [310, 610, 0.48],
     ];
     for (const [yx, yz, yYaw] of yachtSpots) {
-      if (!isClearOfTrack(track, yx, yz, 16)) continue;
+      if (terrain.sampleY(yx, yz) > -0.35) continue;
+      if (!spatial.isCircleClear(yx, yz, 13, 6.0)) continue;
       const yacht = new THREE.Group();
-      yacht.position.set(yx, 0.9, yz);
+      yacht.position.set(yx, 0.65, yz);
       yacht.rotation.y = yYaw;
       const hull = new THREE.Mesh(hullGeo, hullMat);
       const cabin = new THREE.Mesh(cabinGeo, deckMat);
@@ -902,13 +1060,18 @@ export class TrackSceneBuilder {
     }
   }
 
-  private buildInterlagosLake(track: TrackData, theme: ThemePalette): void {
+  private buildInterlagosLake(
+    _track: TrackData,
+    theme: ThemePalette,
+    spatial: TrackSpatialIndex,
+    terrain: TerrainField
+  ): void {
     const waterColor = theme.isNight
       ? 0x091a2e
       : theme.isRainy
         ? 0x2c4b5c
         : 0x0f6d9a;
-    const waterGeo = new THREE.PlaneGeometry(1150, 1500);
+    const waterGeo = new THREE.PlaneGeometry(1600, 1900);
     waterGeo.rotateX(-Math.PI / 2);
     const waterMat = new THREE.MeshStandardMaterial({
       color: waterColor,
@@ -916,7 +1079,7 @@ export class TrackSceneBuilder {
       metalness: 0.55,
     });
     const water = new THREE.Mesh(waterGeo, waterMat);
-    water.position.set(-1285, 0.2, 110);
+    water.position.set(-1540, 0.35, 120);
     water.receiveShadow = true;
     this.group.add(water);
     this.disposables.push(waterGeo, waterMat);
@@ -928,16 +1091,17 @@ export class TrackSceneBuilder {
     this.disposables.push(hullMat, deckMat, hullGeo, cabinGeo);
 
     const boatSpots: Array<[number, number, number]> = [
-      [-835, -90, 0.2],
-      [-860, 45, -0.15],
-      [-815, 195, 0.35],
-      [-790, 325, 0.5],
-      [-920, 130, 0.1],
+      [-855, -90, 0.2],
+      [-885, 45, -0.15],
+      [-845, 195, 0.35],
+      [-835, 325, 0.5],
+      [-945, 130, 0.1],
     ];
     for (const [bx, bz, bYaw] of boatSpots) {
-      if (!isClearOfTrack(track, bx, bz, 16)) continue;
+      if (terrain.sampleY(bx, bz) > -0.35) continue;
+      if (!spatial.isCircleClear(bx, bz, 9, 6.0)) continue;
       const boat = new THREE.Group();
-      boat.position.set(bx, 0.75, bz);
+      boat.position.set(bx, 0.6, bz);
       boat.rotation.y = bYaw;
       const hull = new THREE.Mesh(hullGeo, hullMat);
       const cabin = new THREE.Mesh(cabinGeo, deckMat);
@@ -1120,17 +1284,22 @@ export class TrackSceneBuilder {
     return tex;
   }
 
-  private buildBrakingZoneMarkers(track: TrackData): void {
+  private buildBrakingZoneMarkers(
+    track: TrackData,
+    spatial: TrackSpatialIndex,
+    terrain: TerrainField
+  ): void {
     const samples = track.samples;
+    const isViaduct = track.environment.biome === 'urban-neon';
 
     const stripMat = new THREE.MeshBasicMaterial({
       color: 0xff2244,
       transparent: true,
       opacity: 0.72,
     });
-    const postGeo = new THREE.CylinderGeometry(0.12, 0.14, 3.2, 6);
+    const postGeo = new THREE.CylinderGeometry(0.12, 0.14, 1, 6);
     const postMat = new THREE.MeshStandardMaterial({ color: 0x202634, roughness: 0.5 });
-    const boardGeo = new THREE.PlaneGeometry(2.8, 1.45);
+    const boardGeo = new THREE.PlaneGeometry(3.1, 1.55);
     const tex50 = this.createBoardTexture('50', '#ffffff', '#111111');
     const tex100 = this.createBoardTexture('100', '#ffffff', '#111111');
     const tex150 = this.createBoardTexture('150', '#ffffff', '#111111');
@@ -1156,18 +1325,29 @@ export class TrackSceneBuilder {
       const s = samples[sampleIdx];
       if (s.inTunnel) return;
       const runoff = sideSign < 0 ? s.runoffLeft : s.runoffRight;
-      const lat = sideSign * (s.halfWidth + KERB_WIDTH + Math.min(runoff, 4.5) + 0.85);
+      // Mount cleanly on outer parapet on viaducts, or safely behind the barrier wall on circuits
+      const lat = isViaduct
+        ? sideSign * (s.halfWidth + KERB_WIDTH + runoff + 0.55)
+        : sideSign * (s.halfWidth + KERB_WIDTH + runoff + 1.65);
       const bx = s.x + s.nx * lat;
       const bz = s.z + s.nz * lat;
-      const by = bankedY(s, lat, 0);
+      if (!isViaduct && !spatial.isCircleClear(bx, bz, 0.15, 0.05)) return;
+
+      const roadEdgeY = bankedY(s, lat, 0);
+      const topY = roadEdgeY + 3.25;
+      const baseY = isViaduct
+        ? roadEdgeY + 1.2
+        : Math.min(roadEdgeY, terrain.sampleY(bx, bz)) - 1.2;
+      const postH = Math.max(1.5, topY - baseY);
       const faceYaw = Math.atan2(-s.tx, -s.tz);
 
       const post = new THREE.Mesh(postGeo, postMat);
-      post.position.set(bx, by + 1.6, bz);
+      post.position.set(bx, baseY + postH * 0.5, bz);
+      post.scale.set(1, postH, 1);
       this.group.add(post);
 
       const board = new THREE.Mesh(boardGeo, mat);
-      board.position.set(bx, by + 3.05, bz);
+      board.position.set(bx, topY, bz);
       board.rotation.y = faceYaw;
       this.group.add(board);
     };
@@ -1194,14 +1374,24 @@ export class TrackSceneBuilder {
     }
   }
 
-  private buildStartGantry(track: TrackData, theme: ThemePalette): void {
+  private buildStartGantry(
+    track: TrackData,
+    theme: ThemePalette,
+    leftWallCenter: OffsetFn,
+    rightWallCenter: OffsetFn,
+    terrain: TerrainField
+  ): void {
     const start = track.samples[0];
     const yaw = Math.atan2(start.tx, start.tz);
     const hw = start.halfWidth;
-    const leftSpan = hw + KERB_WIDTH + Math.min(start.runoffLeft, 4.5) + 1.1;
-    const rightSpan = hw + KERB_WIDTH + Math.min(start.runoffRight, 4.5) + 1.1;
-    const totalSpan = leftSpan + rightSpan;
-    const centerShift = (rightSpan - leftSpan) * 0.5;
+    const isViaduct = track.environment.biome === 'urban-neon';
+
+    // Place gantry legs cleanly outside the left & right safety barriers
+    const leftLat = leftWallCenter(start) - (isViaduct ? 0.0 : 0.95);
+    const rightLat = rightWallCenter(start) + (isViaduct ? 0.0 : 0.95);
+    const totalSpan = rightLat - leftLat;
+    const centerShift = (leftLat + rightLat) * 0.5;
+    const beamY = 10.4;
 
     const gantry = new THREE.Group();
     gantry.position.set(start.x, start.y, start.z);
@@ -1239,366 +1429,151 @@ export class TrackSceneBuilder {
       metalness: 0.65,
       roughness: 0.35,
     });
-    const pillarGeo = new THREE.BoxGeometry(1.1, 10.5, 1.4);
-    const pLeft = new THREE.Mesh(pillarGeo, pillarMat);
-    pLeft.position.set(-leftSpan, 5.25, 0);
-    pLeft.castShadow = true;
-    const pRight = new THREE.Mesh(pillarGeo, pillarMat);
-    pRight.position.set(rightSpan, 5.25, 0);
-    pRight.castShadow = true;
-    gantry.add(pLeft, pRight);
 
-    const beamGeo = new THREE.BoxGeometry(totalSpan + 1.4, 2.2, 1.6);
+    // Note: in gantry local space (rotation.y = yaw), local +X maps to (-nx, -nz),
+    // so world offset `s.x + s.nx * lat` corresponds to local x = -lat.
+    const buildGroundedPillar = (lat: number) => {
+      const wx = start.x + start.nx * lat;
+      const wz = start.z + start.nz * lat;
+      const roadEdgeY = bankedY(start, lat, 0);
+      const groundY = isViaduct
+        ? roadEdgeY - 0.1
+        : Math.min(roadEdgeY, terrain.sampleY(wx, wz)) - 2.0;
+      const topWorldY = start.y + beamY + 0.4;
+      const h = Math.max(4, topWorldY - groundY);
+      const geo = new THREE.BoxGeometry(1.15, h, 1.45);
+      this.disposables.push(geo);
+      const mesh = new THREE.Mesh(geo, pillarMat);
+      mesh.position.set(-lat, groundY - start.y + h * 0.5, 0);
+      mesh.castShadow = true;
+      gantry.add(mesh);
+    };
+    buildGroundedPillar(leftLat);
+    buildGroundedPillar(rightLat);
+
+    const beamGeo = new THREE.BoxGeometry(totalSpan + 1.5, 2.2, 1.6);
     const beam = new THREE.Mesh(beamGeo, pillarMat);
-    beam.position.set(centerShift, 10.2, 0);
+    beam.position.set(-centerShift, beamY, 0);
     beam.castShadow = true;
     gantry.add(beam);
 
     const bannerGeo = new THREE.PlaneGeometry(hw * 1.6, 1.5);
     const bannerMat = new THREE.MeshBasicMaterial({ map: checkTex, side: THREE.DoubleSide });
     const bannerF = new THREE.Mesh(bannerGeo, bannerMat);
-    bannerF.position.set(0, 10.2, -0.84);
+    bannerF.position.set(0, beamY, -0.84);
     const bannerB = new THREE.Mesh(bannerGeo, bannerMat);
-    bannerB.position.set(0, 10.2, 0.84);
+    bannerB.position.set(0, beamY, 0.84);
     gantry.add(bannerF, bannerB);
 
-    // F1 5-red-light gantry strip!
     const lightBarColor = theme.isNight ? 0xffd166 : track.environment.barrierStripeColor;
     const neonBarGeo = new THREE.BoxGeometry(totalSpan, 0.28, 0.35);
     const neonBarMat = new THREE.MeshBasicMaterial({ color: lightBarColor });
     const neonBar = new THREE.Mesh(neonBarGeo, neonBarMat);
-    neonBar.position.set(centerShift, 9.0, 0);
+    neonBar.position.set(-centerShift, beamY - 1.2, 0);
     gantry.add(neonBar);
 
     this.group.add(gantry);
-    this.disposables.push(pillarMat, pillarGeo, beamGeo, bannerGeo, bannerMat, neonBarGeo, neonBarMat);
+    this.disposables.push(pillarMat, beamGeo, bannerGeo, bannerMat, neonBarGeo, neonBarMat);
   }
 
-  private buildSceneryProps(track: TrackData, theme: ThemePalette): void {
+  private buildSceneryProps(
+    track: TrackData,
+    theme: ThemePalette,
+    leftWallCenter: OffsetFn,
+    rightWallCenter: OffsetFn,
+    spatial: TrackSpatialIndex,
+    terrain: TerrainField
+  ): void {
     const samples = track.samples;
     const env = track.environment;
     const biome = env.biome;
+    const isViaduct = biome === 'urban-neon';
     const dummy = new THREE.Object3D();
 
-    // 1. Trackside Floodlight Towers (Bahrain iconic tall stadium floodlights, or circuit streetlamps)
+    // Trackside Floodlight Towers / Streetlamps (grounded to terrain or barrier top, no outer trees/buildings)
     const isBahrain = biome === 'desert-bahrain';
     const lightsLit = theme.streetLightsOn || (theme.isNight && env.hasFloodlights);
-    const poleH = isBahrain ? 15.5 : 8.5;
+    const poleH = isBahrain ? 16.5 : 9.0;
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x262c3a, metalness: 0.6, roughness: 0.4 });
     const lampMat = new THREE.MeshBasicMaterial({
       color: lightsLit ? (isBahrain ? 0xfff4de : 0xeef6ff) : 0x9aa4b2,
     });
     this.disposables.push(poleMat, lampMat);
 
-    const lampStride = Math.max(7, Math.floor(samples.length / (isBahrain ? 76 : 54)));
-    const lampIndices: number[] = [];
-    for (let i = 0; i < samples.length; i += lampStride) {
-      if (!samples[i].inTunnel) lampIndices.push(i);
-    }
-
-    const poleGeo = new THREE.CylinderGeometry(isBahrain ? 0.22 : 0.14, isBahrain ? 0.34 : 0.2, poleH, 6);
-    const headGeo = isBahrain
-      ? new THREE.BoxGeometry(3.6, 1.15, 0.8)
-      : new THREE.BoxGeometry(1.6, 0.24, 0.45);
-    const poleInst = new THREE.InstancedMesh(poleGeo, poleMat, Math.max(1, lampIndices.length));
-    const headInst = new THREE.InstancedMesh(headGeo, lampMat, Math.max(1, lampIndices.length));
-    this.disposables.push(poleGeo, headGeo);
-
-    lampIndices.forEach((sampleIdx, idx) => {
-      const s = samples[sampleIdx];
-      const side = idx % 2 === 0 ? 1 : -1;
-      const runoff = side < 0 ? s.runoffLeft : s.runoffRight;
-      const lat = side * (s.halfWidth + KERB_WIDTH + runoff + 2.2);
-      const px = s.x + s.nx * lat;
-      const pz = s.z + s.nz * lat;
-      const by = bankedY(s, lat, 0);
-      const yaw = Math.atan2(s.tx, s.tz);
-
-      dummy.position.set(px, by + poleH * 0.5, pz);
-      dummy.rotation.set(0, yaw, 0);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      poleInst.setMatrixAt(idx, dummy.matrix);
-
-      dummy.position.set(px - s.nx * side * (isBahrain ? 1.1 : 0.7), by + poleH - 0.1, pz - s.nz * side * (isBahrain ? 1.1 : 0.7));
-      dummy.rotation.set(0, yaw, side * (isBahrain ? 0.25 : 0));
-      dummy.updateMatrix();
-      headInst.setMatrixAt(idx, dummy.matrix);
-    });
-    poleInst.count = lampIndices.length;
-    headInst.count = lampIndices.length;
-    poleInst.instanceMatrix.needsUpdate = true;
-    headInst.instanceMatrix.needsUpdate = true;
-    this.group.add(poleInst, headInst);
-
-    // 2. Deterministic Circuit-Specific Exterior Scenery (outside real-world runoff & barriers!)
-    let seed = 1337;
-    const rand = () => {
-      seed = (seed * 16807) % 2147483647;
-      return (seed - 1) / 2147483646;
-    };
-
-    const placements: Array<{
+    const lampStride = Math.max(6, Math.floor(samples.length / (isBahrain ? 82 : 58)));
+    const lampSpots: Array<{
       px: number;
-      py: number;
       pz: number;
+      baseY: number;
+      topY: number;
       yaw: number;
-      r1: number;
-      r2: number;
-      r3: number;
-      r4: number;
+      nx: number;
+      nz: number;
+      side: number;
     }> = [];
 
-    const densityDiv = biome === 'forest-nurburgring' || biome === 'park-monza' ? 140 : 96;
-    const sceneryStride = Math.max(3, Math.floor(samples.length / densityDiv));
-    for (let i = 0; i < samples.length; i += sceneryStride) {
+    for (let i = 0, nIdx = 0; i < samples.length; i += lampStride, nIdx++) {
       const s = samples[i];
       if (s.inTunnel) continue;
-      for (const side of [-1, 1]) {
-        const runoff = side < 0 ? s.runoffLeft : s.runoffRight;
-        const baseOut = s.halfWidth + KERB_WIDTH + runoff + 6.5;
-        const dist = baseOut + rand() * (biome === 'desert-bahrain' ? 55 : 38);
-        const px = s.x + s.nx * side * dist + (rand() - 0.5) * 9;
-        const pz = s.z + s.nz * side * dist + (rand() - 0.5) * 9;
-        const r1 = rand();
-        const r2 = rand();
-        const r3 = rand();
-        const r4 = rand();
-        if (track.id === 'monaco' && pz > 350 && px > 40) continue;
-        if (track.id === 'interlagos' && px < -750) continue;
-        if (track.id === 'bahrain' && Math.abs(px) < 75 && pz > -250 && pz < 520) continue;
-        if (!isClearOfTrack(track, px, pz, 5.5)) continue;
-        placements.push({
-          px,
-          py: Math.max(0, s.y - 0.6),
-          pz,
-          yaw: Math.atan2(s.tx, s.tz),
-          r1,
-          r2,
-          r3,
-          r4,
-        });
+      const side = nIdx % 2 === 0 ? 1 : -1;
+      const wallLat = side < 0 ? leftWallCenter(s) : rightWallCenter(s);
+      const lat = isViaduct ? wallLat + side * 0.25 : wallLat + side * 1.5;
+      const px = s.x + s.nx * lat;
+      const pz = s.z + s.nz * lat;
+
+      if (!isViaduct) {
+        if (!spatial.isCircleClear(px, pz, 0.35, 0.2)) continue;
+        if (terrain.isUnderwater(px, pz, 0.2)) continue;
       }
+
+      const roadEdgeY = bankedY(s, lat, 0);
+      const baseY = isViaduct
+        ? roadEdgeY + 1.15
+        : Math.min(roadEdgeY, terrain.sampleY(px, pz)) - 1.4;
+      const topY = roadEdgeY + poleH;
+
+      lampSpots.push({
+        px,
+        pz,
+        baseY,
+        topY,
+        yaw: Math.atan2(s.tx, s.tz),
+        nx: s.nx,
+        nz: s.nz,
+        side,
+      });
     }
 
-    if (placements.length === 0) return;
+    if (lampSpots.length > 0) {
+      const poleGeo = new THREE.CylinderGeometry(isBahrain ? 0.22 : 0.14, isBahrain ? 0.36 : 0.22, 1, 6);
+      const headGeo = isBahrain
+        ? new THREE.BoxGeometry(3.8, 1.2, 0.85)
+        : new THREE.BoxGeometry(1.7, 0.26, 0.48);
+      const poleInst = new THREE.InstancedMesh(poleGeo, poleMat, lampSpots.length);
+      const headInst = new THREE.InstancedMesh(headGeo, lampMat, lampSpots.length);
+      this.disposables.push(poleGeo, headGeo);
 
-    const dim = theme.isNight ? (theme.isRainy ? 0.38 : 0.5) : theme.isRainy ? 0.76 : 1.0;
-
-    if (biome === 'desert-bahrain') {
-      // Sakhir desert: sand-dune rocky outcrops, oasis date palms, and white modern Bahrain grandstands!
-      const duneGeo = new THREE.ConeGeometry(1, 1, 7);
-      const duneMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0xc99f6b).multiplyScalar(dim),
-        roughness: 0.96,
-      });
-      const trunkGeo = new THREE.CylinderGeometry(0.22, 0.38, 1, 6);
-      const trunkMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0x7c5737).multiplyScalar(dim),
-        roughness: 0.9,
-      });
-      const palmGeo = new THREE.ConeGeometry(3.2, 2.0, 6);
-      const palmMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0x367d39).multiplyScalar(dim),
-        roughness: 0.78,
-      });
-      const standGeo = new THREE.BoxGeometry(16, 7.5, 7);
-      const standMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0xeaeef4).multiplyScalar(dim),
-        roughness: 0.6,
-      });
-
-      const duneInst = new THREE.InstancedMesh(duneGeo, duneMat, placements.length);
-      const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, placements.length);
-      const palmInst = new THREE.InstancedMesh(palmGeo, palmMat, placements.length);
-      const standInst = new THREE.InstancedMesh(standGeo, standMat, placements.length);
-      let dCount = 0;
-      let pCount = 0;
-      let sCount = 0;
-
-      for (const p of placements) {
-        if (p.r1 < 0.56) {
-          // Low sculpted desert sand dune / limestone mound
-          const rx = 11 + p.r2 * 18;
-          const ry = 2.5 + p.r3 * 6.5;
-          dummy.position.set(p.px, p.py + ry * 0.35, p.pz);
-          dummy.rotation.set(0, p.r4 * Math.PI, 0);
-          dummy.scale.set(rx, ry, rx * (0.7 + p.r4 * 0.5));
-          dummy.updateMatrix();
-          duneInst.setMatrixAt(dCount++, dummy.matrix);
-        } else if (p.r1 < 0.86) {
-          // Sakhir oasis palm tree
-          const h = 8 + p.r2 * 5.5;
-          dummy.position.set(p.px, p.py + h * 0.5, p.pz);
-          dummy.rotation.set(0, 0, (p.r3 - 0.5) * 0.18);
-          dummy.scale.set(1, h, 1);
-          dummy.updateMatrix();
-          trunkInst.setMatrixAt(pCount, dummy.matrix);
-
-          dummy.position.set(p.px, p.py + h + 0.3, p.pz);
-          dummy.rotation.set(0, p.r4 * Math.PI, 0);
-          dummy.scale.set(1, 1, 1);
-          dummy.updateMatrix();
-          palmInst.setMatrixAt(pCount, dummy.matrix);
-          pCount++;
-        } else {
-          // Desert trackside spectator grandstand
-          dummy.position.set(p.px, p.py + 3.75, p.pz);
-          dummy.rotation.set(0, p.yaw, 0);
-          dummy.scale.set(1, 1, 1);
-          dummy.updateMatrix();
-          standInst.setMatrixAt(sCount++, dummy.matrix);
-        }
-      }
-
-      duneInst.count = dCount;
-      trunkInst.count = pCount;
-      palmInst.count = pCount;
-      standInst.count = sCount;
-      duneInst.instanceMatrix.needsUpdate = true;
-      trunkInst.instanceMatrix.needsUpdate = true;
-      palmInst.instanceMatrix.needsUpdate = true;
-      standInst.instanceMatrix.needsUpdate = true;
-      this.group.add(duneInst, trunkInst, palmInst, standInst);
-      this.disposables.push(duneGeo, duneMat, trunkGeo, trunkMat, palmGeo, palmMat, standGeo, standMat);
-    } else if (biome === 'street-monaco') {
-      // Monte Carlo Riviera terraced Mediterranean buildings + waterfront palms!
-      const unitBox = new THREE.BoxGeometry(1, 1, 1);
-      const bldgMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0xdccbb8).multiplyScalar(dim),
-        roughness: 0.72,
-      });
-      const roofMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0xb85c42).multiplyScalar(dim),
-        roughness: 0.78,
-      });
-      const winLitMat = new THREE.MeshBasicMaterial({
-        color: theme.isNight ? 0xffe4a8 : 0x5c7c99,
-      });
-      const bInst = new THREE.InstancedMesh(unitBox, bldgMat, placements.length);
-      const rInst = new THREE.InstancedMesh(unitBox, roofMat, placements.length);
-      const wInst = new THREE.InstancedMesh(unitBox, winLitMat, placements.length);
-
-      placements.forEach((p, idx) => {
-        const w = 10 + p.r1 * 12;
-        const d = 10 + p.r2 * 10;
-        const h = 14 + p.r3 * 28;
-        dummy.position.set(p.px, p.py + h * 0.5, p.pz);
+      lampSpots.forEach((p, idx) => {
+        const h = Math.max(2, p.topY - p.baseY);
+        dummy.position.set(p.px, p.baseY + h * 0.5, p.pz);
         dummy.rotation.set(0, p.yaw, 0);
-        dummy.scale.set(w, h, d);
+        dummy.scale.set(1, h, 1);
         dummy.updateMatrix();
-        bInst.setMatrixAt(idx, dummy.matrix);
+        poleInst.setMatrixAt(idx, dummy.matrix);
 
-        dummy.position.set(p.px, p.py + h + 0.45, p.pz);
-        dummy.scale.set(w + 0.4, 0.9, d + 0.4);
+        const armReach = isBahrain ? 1.25 : 0.78;
+        dummy.position.set(p.px - p.nx * p.side * armReach, p.topY - 0.1, p.pz - p.nz * p.side * armReach);
+        dummy.rotation.set(0, p.yaw, p.side * (isBahrain ? 0.24 : 0));
+        dummy.scale.set(1, 1, 1);
         dummy.updateMatrix();
-        rInst.setMatrixAt(idx, dummy.matrix);
-
-        dummy.position.set(p.px, p.py + h * 0.65, p.pz);
-        dummy.scale.set(w + 0.25, 1.4, d + 0.25);
-        dummy.updateMatrix();
-        wInst.setMatrixAt(idx, dummy.matrix);
-      });
-      bInst.instanceMatrix.needsUpdate = true;
-      rInst.instanceMatrix.needsUpdate = true;
-      wInst.instanceMatrix.needsUpdate = true;
-      this.group.add(bInst, rInst, wInst);
-      this.disposables.push(unitBox, bldgMat, roofMat, winLitMat);
-    } else if (biome === 'urban-neon') {
-      // Urban viaduct skyline buildings
-      const unitBox = new THREE.BoxGeometry(1, 1, 1);
-      const bMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0x283244).multiplyScalar(dim),
-        roughness: 0.55,
-        metalness: 0.35,
-      });
-      const winMat = new THREE.MeshBasicMaterial({
-        color: theme.isNight ? 0xffd166 : 0x7da2c2,
-      });
-      const bInst = new THREE.InstancedMesh(unitBox, bMat, placements.length);
-      const wInst = new THREE.InstancedMesh(unitBox, winMat, placements.length);
-      placements.forEach((p, idx) => {
-        const w = 8 + p.r1 * 12;
-        const d = 8 + p.r2 * 12;
-        const h = 16 + p.r3 * 40;
-        dummy.position.set(p.px, p.py + h * 0.5, p.pz);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(w, h, d);
-        dummy.updateMatrix();
-        bInst.setMatrixAt(idx, dummy.matrix);
-
-        dummy.position.set(p.px, p.py + h - 0.5, p.pz);
-        dummy.scale.set(w + 0.35, 0.6, d + 0.35);
-        dummy.updateMatrix();
-        wInst.setMatrixAt(idx, dummy.matrix);
-      });
-      bInst.instanceMatrix.needsUpdate = true;
-      wInst.instanceMatrix.needsUpdate = true;
-      this.group.add(bInst, wInst);
-      this.disposables.push(unitBox, bMat, winMat);
-    } else {
-      // Monza Royal Park, Interlagos São Paulo Bowl, Nürburgring Eifel Forest & Apex GP
-      const isDarkForest = biome === 'forest-nurburgring';
-      const pineGeo = new THREE.ConeGeometry(1, 1, 7);
-      const trGeo = new THREE.CylinderGeometry(0.35, 0.48, 2.4, 6);
-      const gGeo = new THREE.BoxGeometry(16, 7.5, 6.5);
-
-      const leafBase = isDarkForest ? 0x1c5928 : biome === 'bowl-interlagos' ? 0x2c8239 : 0x247332;
-      const leafMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(leafBase).multiplyScalar(dim),
-        roughness: 0.82,
-      });
-      const trunkMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0x5e3c20).multiplyScalar(dim),
-        roughness: 0.92,
-      });
-      const gMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0xe3e7ed).multiplyScalar(dim),
-        roughness: 0.68,
+        headInst.setMatrixAt(idx, dummy.matrix);
       });
 
-      const pineInst = new THREE.InstancedMesh(pineGeo, leafMat, placements.length);
-      const trInst = new THREE.InstancedMesh(trGeo, trunkMat, placements.length);
-      const standInst = new THREE.InstancedMesh(gGeo, gMat, placements.length);
-      let treeCount = 0;
-      let standCount = 0;
-
-      const standChance = isDarkForest ? 0.08 : biome === 'bowl-interlagos' ? 0.28 : 0.18;
-      for (const p of placements) {
-        if (p.r1 > standChance) {
-          const h = (isDarkForest ? 10 : 7.5) + p.r2 * 7.5;
-          const r = 2.6 + p.r3 * 1.6;
-          dummy.position.set(p.px, p.py + h * 0.5 + 1.8, p.pz);
-          dummy.rotation.set(0, 0, 0);
-          dummy.scale.set(r, h, r);
-          dummy.updateMatrix();
-          pineInst.setMatrixAt(treeCount, dummy.matrix);
-
-          dummy.position.set(p.px, p.py + 1.2, p.pz);
-          dummy.scale.set(1, 1, 1);
-          dummy.updateMatrix();
-          trInst.setMatrixAt(treeCount, dummy.matrix);
-          treeCount++;
-        } else {
-          dummy.position.set(p.px, p.py + 3.75, p.pz);
-          dummy.rotation.set(0, p.yaw, 0);
-          dummy.scale.set(1, 1, 1);
-          dummy.updateMatrix();
-          standInst.setMatrixAt(standCount++, dummy.matrix);
-        }
-      }
-
-      pineInst.count = treeCount;
-      trInst.count = treeCount;
-      standInst.count = standCount;
-      pineInst.instanceMatrix.needsUpdate = true;
-      trInst.instanceMatrix.needsUpdate = true;
-      standInst.instanceMatrix.needsUpdate = true;
-      this.group.add(pineInst, trInst, standInst);
-      this.disposables.push(pineGeo, trGeo, gGeo, leafMat, trunkMat, gMat);
+      finalizeInstancedMesh(poleInst, lampSpots.length);
+      finalizeInstancedMesh(headInst, lampSpots.length);
+      this.group.add(poleInst, headInst);
     }
   }
-
   public clear(): void {
     while (this.group.children.length > 0) {
       this.group.remove(this.group.children[0]);

@@ -272,7 +272,7 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
     defaultRunoff: 0.45,
     scale: 1.14,
     tunnelLabel: 'TUNNEL LOUIS II',
-    tunnelOpenSide: 'right',
+    tunnelOpenSide: 'none',
     environment: {
       biome: 'street-monaco',
       groundPrimary: '#6d7076',
@@ -313,7 +313,7 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
       { x: 615, y: 7.8, z: -10, w: 6.0, bank: -1.0, runL: 0.6, runR: 0.4 },
       // Turn 8: Portier sweeping right onto Mediterranean waterfront
       { x: 645, y: 7.0, z: 65, w: 6.2, bank: -1.8, runL: 1.2, runR: 0.4 },
-      // Turn 9: Tunnel Louis II (~330m curved high-speed tunnel with sea colonnade on right!)
+      // Turn 9: Tunnel Louis II (~330m curved high-speed fully enclosed tunnel!)
       { x: 615, y: 6.8, z: 135, w: 6.4, bank: -2.0, runL: 0.4, runR: 0.4, tunnel: true },
       { x: 540, y: 6.3, z: 220, w: 6.4, bank: -2.2, runL: 0.4, runR: 0.4, tunnel: true },
       { x: 435, y: 5.5, z: 295, w: 6.4, bank: -1.8, runL: 0.4, runR: 0.4, tunnel: true },
