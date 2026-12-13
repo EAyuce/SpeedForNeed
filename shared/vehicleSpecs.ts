@@ -48,11 +48,14 @@ export const F1_SPECS = {
   /** MGU-H subtle exhaust thermal harvest rate while at high speed/throttle (MJ/s) */
   ersThermalHarvestMjPerSec: 0.025,
 
-  /** Guardrail barrier scraping friction parameters (continuous slowdown while leaning on barrier) */
-  barrierKineticMu: 0.72,
-  barrierBaseNormalFactor: 0.42, // Baseline contact normal force as fraction of m*g when pressed on wall
-  barrierSteerNormalFactor: 0.95, // Extra wall pressing force when steering/centrifugally pushed into wall
-  barrierViscousDragNPerMs: 135, // Speed-proportional metal-on-guardrail scraping resistance (N per m/s)
+  /** Guardrail barrier scraping physics (allows accelerating along barrier up to a capped wall-ride speed) */
+  barrierMaxScrapeSpeedMs: 43.0,     // ~155 km/h maximum speed while continuously riding/scraping the barrier
+  barrierLowSpeedDragN: 1_200,       // Mild scraping resistance below cap so car accelerates cleanly along wall
+  barrierSteerDragN: 950,            // Extra mild drag when steering directly into the wall below cap
+  barrierOverCapMinDecelMs2: 4.5,    // Smooth baseline deceleration (m/s^2) when wall-riding above the speed cap
+  barrierOverCapDecelRate: 0.45,     // Additional smooth pull-down rate (1/s) proportional to excess speed over cap
+  barrierOverCapMaxDecelMs2: 14.0,   // Max smooth decel (m/s^2) so high-speed wall hits never drop speed brutally
+  barrierWallAlignRate: 6.5,         // Smooth heading alignment rate (1/s) guiding the car cleanly along guardrail
 
   /** Separate Uphill & Downhill slope acceleration formula coefficients */
   uphillClimbLoadFactor: 0.65,   // High-speed grade load amplification while climbing

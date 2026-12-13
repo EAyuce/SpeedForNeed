@@ -204,6 +204,8 @@ export class LocalCarPhysics {
     const s = this.state;
     const prevX = s.x;
     const prevZ = s.z;
+    const preStepVx = s.vx;
+    const preStepVz = s.vz;
     s.isDrifting = false; // Drift mechanic disabled — pure high-downforce racing grip
 
     if (this.impactSlideTimer > 0) {
@@ -274,10 +276,13 @@ export class LocalCarPhysics {
       ersDeployRateMjPerSec,
       ersMaxBrakeHarvestMjPerSec,
       ersThermalHarvestMjPerSec,
-      barrierKineticMu,
-      barrierBaseNormalFactor,
-      barrierSteerNormalFactor,
-      barrierViscousDragNPerMs,
+      barrierMaxScrapeSpeedMs,
+      barrierLowSpeedDragN,
+      barrierSteerDragN,
+      barrierOverCapMinDecelMs2,
+      barrierOverCapDecelRate,
+      barrierOverCapMaxDecelMs2,
+      barrierWallAlignRate,
     } = F1_SPECS;
 
     this.poseMatrix = createPoseMatrix(s.x, s.z, s.yaw);
@@ -602,10 +607,43 @@ export class LocalCarPhysics {
       }
     }
 
-    // Continuous Barrier Scraping Friction: when leaning/riding along the guardrail,
-    // metal-on-barrier kinetic friction + scraping resistance steadily slows the car!
+    // Arcade-sim Guardrail Wall-Riding Physics:
+    // - Smoothly guides nose along the barrier so the car never wedges to a stop
+    // - Allows accelerating cleanly along the barrier up to barrierMaxScrapeSpeedMs (~155 km/h)
+    // - Smoothly decelerates high-speed wall-riding down toward the cap instead of brutal instant drops
     if (barrier.hit || barrier.scraping) {
-      const vTan = s.vx * barrier.tx + s.vz * barrier.tz;
+      // steer = +1 left, -1 right; wallSide = -1 left barrier, +1 right barrier
+      const steerIntoWall = Math.max(0, -input.steer * barrier.wallSide);
+      const steerAwayFromWall = Math.max(0, input.steer * barrier.wallSide);
+
+      let vTan = s.vx * barrier.tx + s.vz * barrier.tz;
+      const preStepAbsVTan = Math.abs(preStepVx * barrier.tx + preStepVz * barrier.tz);
+
+      // 1. Gently align car heading along the barrier tangent when nose points into the wall
+      //    (unless the driver is actively steering away from the wall to rejoin the track)
+      const curFwd = extractForwardAxis(this.poseMatrix);
+      const fwdDotInwardN = curFwd.x * barrier.nx + curFwd.z * barrier.nz;
+      if (steerAwayFromWall < 0.15 && fwdDotInwardN < -0.02) {
+        const alignSign = curFwd.x * barrier.tx + curFwd.z * barrier.tz >= 0 ? 1 : -1;
+        const wallYaw = Math.atan2(barrier.tx * alignSign, barrier.tz * alignSign);
+        let yawDiff = wallYaw - s.yaw;
+        while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+        while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+        if (Math.abs(yawDiff) < Math.PI * 0.48) {
+          s.yaw += yawDiff * Math.min(1, dt * barrierWallAlignRate);
+          s.omega *= Math.exp(-8 * dt);
+          this.poseMatrix = createPoseMatrix(s.x, s.z, s.yaw);
+        }
+      }
+
+      // Remove any residual velocity pushing straight into the barrier so car glides smoothly along it
+      const vIntoN = s.vx * barrier.nx + s.vz * barrier.nz;
+      if (vIntoN < 0) {
+        s.vx -= barrier.nx * vIntoN;
+        s.vz -= barrier.nz * vIntoN;
+      }
+
+      vTan = s.vx * barrier.tx + s.vz * barrier.tz;
       const absVTan = Math.abs(vTan);
       if (absVTan > 0.25) {
         s.isScrapingWall = true;
@@ -614,20 +652,36 @@ export class LocalCarPhysics {
         events.scrapeY = s.y;
         events.scrapeZ = barrier.contactZ;
 
-        // steer = +1 left, -1 right; wallSide = -1 left barrier, +1 right barrier
-        const steerIntoWall = Math.max(0, -input.steer * barrier.wallSide);
-        const latPushFactor = Math.abs(s.latG) * 0.35;
-        const wallNormalForceN =
-          massKg *
-            gravity *
-            (barrierBaseNormalFactor + steerIntoWall * barrierSteerNormalFactor + latPushFactor) +
-          Math.min(12_000, barrier.penetration * 22_000);
+        const tanSign = Math.sign(vTan);
+        const cap = barrierMaxScrapeSpeedMs;
 
-        const wallFrictionForceN =
-          barrierKineticMu * wallNormalForceN + barrierViscousDragNPerMs * absVTan;
-        const dvTan = Math.min(absVTan, (wallFrictionForceN / massKg) * dt) * Math.sign(vTan);
-        s.vx -= barrier.tx * dvTan;
-        s.vz -= barrier.tz * dvTan;
+        if (absVTan > cap) {
+          if (preStepAbsVTan <= cap + 0.35) {
+            // Accelerating along the barrier reached the wall-ride speed cap -> hold cleanly at cap
+            const drop = absVTan - cap;
+            s.vx -= barrier.tx * drop * tanSign;
+            s.vz -= barrier.tz * drop * tanSign;
+          } else {
+            // Hit/scraping above the cap -> prevent further acceleration past pre-step speed
+            // and smoothly pull speed down toward the wall-ride cap
+            const baseOverSpeed = Math.min(absVTan, preStepAbsVTan);
+            const excess = Math.max(0, baseOverSpeed - cap);
+            const decelMs2 = Math.min(
+              barrierOverCapMaxDecelMs2,
+              barrierOverCapMinDecelMs2 + excess * barrierOverCapDecelRate
+            );
+            const targetAbsVTan = Math.max(cap, baseOverSpeed - decelMs2 * dt);
+            const drop = Math.max(0, absVTan - targetAbsVTan);
+            s.vx -= barrier.tx * drop * tanSign;
+            s.vz -= barrier.tz * drop * tanSign;
+          }
+        } else {
+          // Below wall-ride cap: mild scraping drag so car still accelerates cleanly along the barrier
+          const dragForceN = barrierLowSpeedDragN + steerIntoWall * barrierSteerDragN;
+          const dvTan = Math.min(absVTan, (dragForceN / massKg) * dt);
+          s.vx -= barrier.tx * dvTan * tanSign;
+          s.vz -= barrier.tz * dvTan * tanSign;
+        }
       }
     }
 

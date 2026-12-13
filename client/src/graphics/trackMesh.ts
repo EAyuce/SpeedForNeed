@@ -544,19 +544,21 @@ export class TrackSceneBuilder {
     terrain: TerrainField
   ): void {
     const biome = track.environment.biome;
+    const terrainTheme = track.environment.terrainTheme;
     const isViaduct = biome === 'urban-neon';
 
-    let baseHex = 0x75726b;
-    if (biome === 'desert-bahrain') baseHex = 0xb08b5c;
-    else if (biome === 'forest-nurburgring') baseHex = 0x2f4d2d;
-    else if (biome === 'bowl-interlagos' || biome === 'park-monza' || biome === 'gp-apex')
-      baseHex = 0x3a5c36;
-    else if (biome === 'street-monaco') baseHex = 0x767470;
-    else if (isViaduct) baseHex = 0x3b4456;
+    let baseHex = 0x3b7637;
+    if (isViaduct) baseHex = 0x3b4456;
+    else if (terrainTheme === 'sand') baseHex = 0xc49a62;
+    else if (terrainTheme === 'snow') baseHex = 0xd5e3f0;
 
+    const isSnowBank = !isViaduct && terrainTheme === 'snow';
     const col = new THREE.Color(baseHex);
-    if (theme.isNight) col.multiplyScalar(theme.isRainy ? 0.42 : 0.56);
-    else if (theme.isRainy) col.multiplyScalar(0.76);
+    if (theme.isNight) {
+      col.multiplyScalar(theme.isRainy ? (isSnowBank ? 0.5 : 0.42) : isSnowBank ? 0.62 : 0.56);
+    } else if (theme.isRainy) {
+      col.multiplyScalar(isSnowBank ? 0.84 : 0.76);
+    }
 
     const skirtMat = new THREE.MeshStandardMaterial({
       color: col,

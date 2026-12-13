@@ -31,8 +31,11 @@ export type CircuitBiome =
   | 'urban-neon'
   | 'gp-apex';
 
+export type TerrainTheme = 'green' | 'snow' | 'sand';
+
 export interface TrackEnvironment {
   biome: CircuitBiome;
+  terrainTheme: TerrainTheme;
   groundPrimary: string;
   groundSecondary: string;
   curbA: string;
@@ -147,8 +150,9 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
     tunnelOpenSide: 'none',
     environment: {
       biome: 'desert-bahrain',
-      groundPrimary: '#c69e6b',
-      groundSecondary: '#b38956',
+      terrainTheme: 'sand',
+      groundPrimary: '#d8b075',
+      groundSecondary: '#c19557',
       curbA: '#d91f26',
       curbB: '#f4f6f8',
       runoffSurface: 'asphalt-runoff',
@@ -211,8 +215,9 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
     tunnelOpenSide: 'none',
     environment: {
       biome: 'park-monza',
-      groundPrimary: '#2f6230',
-      groundSecondary: '#254f26',
+      terrainTheme: 'green',
+      groundPrimary: '#3f8c3d',
+      groundSecondary: '#2f702e',
       curbA: '#d92626',
       curbB: '#f4f6f8',
       curbC: '#1f8a42',
@@ -275,8 +280,9 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
     tunnelOpenSide: 'none',
     environment: {
       biome: 'street-monaco',
-      groundPrimary: '#6d7076',
-      groundSecondary: '#585c63',
+      terrainTheme: 'green',
+      groundPrimary: '#478b43',
+      groundSecondary: '#356f33',
       curbA: '#e02424',
       curbB: '#f7f7f7',
       runoffSurface: 'asphalt-runoff',
@@ -351,8 +357,9 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
     tunnelOpenSide: 'none',
     environment: {
       biome: 'bowl-interlagos',
-      groundPrimary: '#367536',
-      groundSecondary: '#2d632e',
+      terrainTheme: 'green',
+      groundPrimary: '#418f3f',
+      groundSecondary: '#317330',
       curbA: '#009c3b',
       curbB: '#ffdf00',
       curbC: '#ffffff',
@@ -400,8 +407,8 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
   },
   nurburgring: {
     id: 'nurburgring',
-    name: 'Nürburgring 24h (7.6 km · Yeşil Cehennem)',
-    description: 'GP + Nordschleife · Dar orman yolu, Flugplatz, Fuchsröhre, 16° eğimli Karussell & Hohe Acht (+78m)',
+    name: 'Nürburgring 24h (7.6 km · Karlı Eifel)',
+    description: 'GP + Nordschleife · Karlı Eifel dağları, Flugplatz, Fuchsröhre, 16° eğimli Karussell & Hohe Acht (+78m)',
     halfWidth: 7.2,
     defaultRunoff: 3.5,
     scale: 1.24,
@@ -409,14 +416,15 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
     tunnelOpenSide: 'none',
     environment: {
       biome: 'forest-nurburgring',
-      groundPrimary: '#244d25',
-      groundSecondary: '#1b3c1c',
+      terrainTheme: 'snow',
+      groundPrimary: '#e6eff8',
+      groundSecondary: '#cbdcee',
       curbA: '#d92626',
       curbB: '#f2f4f7',
       runoffSurface: 'grass',
-      runoffColor: '#2d5c2b',
-      runoffAccentColor: '#9e9585',
-      barrierColor: 0x9aa4b0,
+      runoffColor: '#dce8f4',
+      runoffAccentColor: '#b9cde0',
+      barrierColor: 0xcbd5e1,
       barrierStripeColor: 0xd92626,
       hasFloodlights: false,
     },
@@ -469,16 +477,17 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
   },
   'neon-ring': {
     id: 'neon-ring',
-    name: 'Neon Ring Otoyolu (1.0 km · Viyadük & Tünel)',
-    description: 'Yükseltili şehir ringi (+18.5m viyadük), eğimli hızlı virajlar & otoyol tüneli',
+    name: 'Neon Ring Otoyolu (1.0 km · Karlı Viyadük & Tünel)',
+    description: 'Karlı kış otoyolu (+18.5m viyadük), eğimli hızlı virajlar & kapalı otoyol tüneli',
     halfWidth: 9.5,
     defaultRunoff: 1.5,
     tunnelLabel: 'RING TUNNEL',
     tunnelOpenSide: 'none',
     environment: {
       biome: 'urban-neon',
-      groundPrimary: '#242936',
-      groundSecondary: '#1c202b',
+      terrainTheme: 'snow',
+      groundPrimary: '#dfe9f5',
+      groundSecondary: '#c2d5e8',
       curbA: '#ff6b35',
       curbB: '#f4f6f8',
       runoffSurface: 'asphalt-runoff',
@@ -504,20 +513,22 @@ export const TRACK_DEFINITIONS: Record<TrackId, TrackDefinition> = {
   },
   'apex-gp': {
     id: 'apex-gp',
-    name: 'Apex Grand Prix (1.3 km · Yükseltili & Tünelli)',
-    description: 'Tepe tırmanışı (+23.5m), inişli teknik S-şikanlar, galeri tüneli & geniş kaçış alanları',
+    name: 'Apex Grand Prix (1.3 km · Kumlu Çöl & Tünel)',
+    description: 'Kumlu çöl tepeleri (+23.5m), inişli teknik S-şikanlar, galeri tüneli & geniş kum kaçış alanları',
     halfWidth: 8.8,
     defaultRunoff: 5.0,
     tunnelLabel: 'APEX GALLERY',
     tunnelOpenSide: 'left',
     environment: {
       biome: 'gp-apex',
-      groundPrimary: '#366f34',
-      groundSecondary: '#2d5c2b',
+      terrainTheme: 'sand',
+      groundPrimary: '#d5ab70',
+      groundSecondary: '#bc8f53',
       curbA: '#e52521',
       curbB: '#f7f7f7',
-      runoffSurface: 'gravel',
-      runoffColor: '#b5aa98',
+      runoffSurface: 'sand',
+      runoffColor: '#cfa76e',
+      runoffAccentColor: '#b68b52',
       barrierColor: 0xd8dde4,
       barrierStripeColor: 0xe52521,
       hasFloodlights: true,

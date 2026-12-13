@@ -348,13 +348,43 @@ export function createRunoffTexture(env: TrackEnvironment, theme: ThemePalette):
       ctx.fillStyle = `rgba(${v},${v},${v - 10},${0.06 + Math.random() * 0.12})`;
       ctx.fillRect(x, y, 3, 3);
     }
-  } else if (env.runoffSurface === 'grass') {
-    // Eifel grass verge with mowed texture
-    for (let i = 0; i < 4000; i++) {
+  } else if (env.runoffSurface === 'sand') {
+    // Raked desert sand runoff trap with wind grooves & fine golden grain
+    for (let x = 0; x < 512; x += 22) {
+      ctx.fillStyle = 'rgba(130, 88, 42, 0.11)';
+      ctx.fillRect(x, 0, 7, 512);
+    }
+    for (let i = 0; i < 9500; i++) {
       const x = Math.random() * 512;
       const y = Math.random() * 512;
-      ctx.fillStyle = Math.random() > 0.5 ? 'rgba(90, 150, 70, 0.14)' : 'rgba(15, 35, 15, 0.18)';
-      ctx.fillRect(x, y, 4, 8);
+      ctx.fillStyle =
+        Math.random() > 0.5
+          ? `rgba(255,235,195,${0.06 + Math.random() * 0.1})`
+          : `rgba(110,75,35,${0.05 + Math.random() * 0.1})`;
+      ctx.fillRect(x, y, 3, 3);
+    }
+  } else if (env.runoffSurface === 'grass') {
+    if (env.terrainTheme === 'snow') {
+      // Compacted snow-covered winter verge with subtle frost drifts & ice sparkle
+      for (let y = 0; y < 512; y += 26) {
+        ctx.fillStyle = 'rgba(145, 175, 210, 0.14)';
+        ctx.fillRect(0, y, 512, 10);
+      }
+      for (let i = 0; i < 5500; i++) {
+        const x = Math.random() * 512;
+        const y = Math.random() * 512;
+        ctx.fillStyle =
+          Math.random() > 0.45 ? 'rgba(255, 255, 255, 0.22)' : 'rgba(140, 170, 205, 0.14)';
+        ctx.fillRect(x, y, 3, 3);
+      }
+    } else {
+      // Grass verge with mowed texture
+      for (let i = 0; i < 4000; i++) {
+        const x = Math.random() * 512;
+        const y = Math.random() * 512;
+        ctx.fillStyle = Math.random() > 0.5 ? 'rgba(90, 150, 70, 0.14)' : 'rgba(15, 35, 15, 0.18)';
+        ctx.fillRect(x, y, 4, 8);
+      }
     }
   } else {
     // Painted FIA asphalt runoff (Interlagos / Monaco / Neon Ring)
@@ -393,22 +423,29 @@ export function createGroundTexture(env: TrackEnvironment, theme: ThemePalette):
   canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
 
+  const isSnow = env.terrainTheme === 'snow';
   const dim = theme.isNight
     ? theme.isRainy
-      ? 0.32
-      : 0.42
+      ? isSnow
+        ? 0.5
+        : 0.36
+      : isSnow
+        ? 0.62
+        : 0.48
     : theme.isRainy
-      ? 0.72
+      ? isSnow
+        ? 0.84
+        : 0.76
       : 1.0;
 
   ctx.fillStyle = shadeHex(env.groundPrimary, dim);
   ctx.fillRect(0, 0, 512, 512);
 
-  if (env.biome === 'desert-bahrain') {
-    // Wind-swept Sakhir desert sand ripples & dune shading
+  if (env.terrainTheme === 'sand') {
+    // Wind-swept desert sand ripples & golden dune shading
     ctx.fillStyle = shadeHex(env.groundSecondary, dim);
     for (let y = 0; y < 512; y += 18) {
-      ctx.globalAlpha = 0.22;
+      ctx.globalAlpha = 0.24;
       ctx.beginPath();
       ctx.moveTo(0, y);
       for (let x = 0; x <= 512; x += 64) {
@@ -420,24 +457,63 @@ export function createGroundTexture(env: TrackEnvironment, theme: ThemePalette):
       ctx.fill();
     }
     ctx.globalAlpha = 1.0;
-    for (let i = 0; i < 4500; i++) {
+    for (let i = 0; i < 5500; i++) {
       const x = Math.random() * 512;
       const y = Math.random() * 512;
-      ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,230,190,0.06)' : 'rgba(90,60,30,0.08)';
+      ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,235,195,0.08)' : 'rgba(95,62,28,0.09)';
       ctx.fillRect(x, y, 2, 2);
     }
-  } else {
+  } else if (env.terrainTheme === 'snow') {
+    // Soft wind-drifted snow waves, cool glacial shadow pockets & fine crystalline sparkle
     ctx.fillStyle = shadeHex(env.groundSecondary, dim);
-    for (let i = 0; i < 750; i++) {
+    for (let y = 0; y < 512; y += 22) {
+      ctx.globalAlpha = 0.28;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      for (let x = 0; x <= 512; x += 64) {
+        ctx.lineTo(x, y + Math.sin(x * 0.02 + y * 0.06) * 7);
+      }
+      ctx.lineTo(512, y + 12);
+      ctx.lineTo(0, y + 12);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 0.22;
+    for (let i = 0; i < 420; i++) {
       const x = Math.random() * 512;
       const y = Math.random() * 512;
-      const r = 5 + Math.random() * 16;
-      ctx.globalAlpha = 0.28;
+      const r = 8 + Math.random() * 20;
+      ctx.fillStyle = Math.random() > 0.5 ? '#ffffff' : shadeHex(env.groundSecondary, dim * 0.94);
       ctx.beginPath();
       ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalAlpha = 1.0;
+    for (let i = 0; i < 6000; i++) {
+      const x = Math.random() * 512;
+      const y = Math.random() * 512;
+      ctx.fillStyle = Math.random() > 0.35 ? 'rgba(255,255,255,0.16)' : 'rgba(130,165,205,0.12)';
+      ctx.fillRect(x, y, 2, 2);
+    }
+  } else {
+    // Lush green grass meadow patches & fine organic grass texture
+    ctx.fillStyle = shadeHex(env.groundSecondary, dim);
+    for (let i = 0; i < 820; i++) {
+      const x = Math.random() * 512;
+      const y = Math.random() * 512;
+      const r = 6 + Math.random() * 18;
+      ctx.globalAlpha = 0.26;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1.0;
+    for (let i = 0; i < 5200; i++) {
+      const x = Math.random() * 512;
+      const y = Math.random() * 512;
+      ctx.fillStyle = Math.random() > 0.5 ? 'rgba(165,230,120,0.08)' : 'rgba(18,52,20,0.09)';
+      ctx.fillRect(x, y, 2, 4);
+    }
   }
 
   const tex = new THREE.CanvasTexture(canvas);

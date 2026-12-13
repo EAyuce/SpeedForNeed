@@ -479,22 +479,21 @@ export class TerrainField {
     // 2. Compute organic biome vertex coloring (slope rock/cliff shading, valley depth, shoreline!)
     const normAttr = geo.attributes.normal as THREE.BufferAttribute;
     const colors = new Float32Array(cols * cols * 3);
+    const terrainTheme = track.environment.terrainTheme;
     const baseCol = new THREE.Color();
     const rockCol = new THREE.Color(
-      biome === 'desert-bahrain'
-        ? 0xb6956c
-        : biome === 'street-monaco'
-          ? 0x8f8a82
-          : 0x5c605c
+      terrainTheme === 'sand'
+        ? 0xb58854
+        : terrainTheme === 'snow'
+          ? 0x879bb3
+          : 0x5a6b54
     );
     const crestCol = new THREE.Color(
-      biome === 'desert-bahrain'
-        ? 0xdfb987
-        : biome === 'street-monaco'
-          ? 0xb5aba0
-          : biome === 'urban-neon'
-            ? 0x9aa4b4
-            : 0xc2d4b0
+      terrainTheme === 'sand'
+        ? 0xf2cf96
+        : terrainTheme === 'snow'
+          ? 0xf7fbff
+          : 0x9cd67d
     );
     const shoreCol = new THREE.Color(0x9a8c76);
 
@@ -578,11 +577,23 @@ export class TerrainField {
     outerGeo.setIndex(frameIndices);
     outerGeo.computeVertexNormals();
 
+    const isSnow = terrainTheme === 'snow';
+    const outerDim = theme.isNight
+      ? theme.isRainy
+        ? isSnow
+          ? 0.48
+          : 0.34
+        : isSnow
+          ? 0.6
+          : 0.46
+      : theme.isRainy
+        ? isSnow
+          ? 0.82
+          : 0.72
+        : 0.94;
     const outerMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(track.environment.groundSecondary).multiplyScalar(
-        theme.isNight ? (theme.isRainy ? 0.28 : 0.38) : theme.isRainy ? 0.68 : 0.92
-      ),
-      roughness: 0.96,
+      color: new THREE.Color(track.environment.groundSecondary).multiplyScalar(outerDim),
+      roughness: isSnow ? 0.86 : 0.96,
       metalness: 0.02,
       side: THREE.DoubleSide,
     });

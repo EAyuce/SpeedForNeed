@@ -443,13 +443,14 @@ export function solveTrackBarrierCollision(
     const denomN =
       body.invInertia.invMass + rCrossN * rCrossN * body.invInertia.invInertia;
 
-    // Realistic guardrail restitution: subtle crisp rebound without flinging across the road
-    const restitution = impactSpeed > 4.0 ? 0.22 : 0.1;
+    // Subtle crisp guardrail rebound without flinging across the road
+    const restitution = impactSpeed > 4.5 ? 0.16 : 0.06;
     const jn = (-(1 + restitution) * vDotN) / denomN;
 
-    // Guardrail sliding friction proportional to normal impulse (scrubs speed on wall impact)
+    // Gentle guardrail sliding friction on impact (preserves momentum on glancing hits;
+    // continuous wall-ride speed cap is handled smoothly in car physics)
     const vDotT = vp.x * tx + vp.z * tz;
-    const muWall = 0.26;
+    const muWall = 0.06;
     const jtRaw = -vDotT / body.invInertia.invMass;
     const jt = Math.max(-muWall * Math.abs(jn), Math.min(muWall * Math.abs(jn), jtRaw));
 
@@ -461,7 +462,7 @@ export function solveTrackBarrierCollision(
     dvx = body.invInertia.invMass * jx;
     dvz = body.invInertia.invMass * jz;
     // Controlled rotational deflection aligning nose gently along the guardrail
-    dOmega = Math.max(-1.4, Math.min(1.4, body.invInertia.invInertia * tauY * 0.22));
+    dOmega = Math.max(-1.1, Math.min(1.1, body.invInertia.invInertia * tauY * 0.18));
   }
 
   return {

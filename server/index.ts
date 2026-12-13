@@ -452,14 +452,22 @@ function stepBots(dt: number, elapsedMs: number): void {
       const absVTan = Math.abs(vTan);
       if (absVTan > 0.4) {
         p.isScrapingWall = true;
-        const wallNormalN =
-          F1_SPECS.massKg * F1_SPECS.gravity * F1_SPECS.barrierBaseNormalFactor +
-          Math.min(10_000, barrier.penetration * 18_000);
-        const wallFrictionN =
-          F1_SPECS.barrierKineticMu * wallNormalN + F1_SPECS.barrierViscousDragNPerMs * absVTan;
-        const dvTan = Math.min(absVTan, (wallFrictionN / F1_SPECS.massKg) * dt) * Math.sign(vTan);
-        p.vx -= barrier.tx * dvTan;
-        p.vz -= barrier.tz * dvTan;
+        const tanSign = Math.sign(vTan);
+        const cap = F1_SPECS.barrierMaxScrapeSpeedMs;
+        if (absVTan > cap) {
+          const excess = absVTan - cap;
+          const decelMs2 = Math.min(
+            F1_SPECS.barrierOverCapMaxDecelMs2,
+            F1_SPECS.barrierOverCapMinDecelMs2 + excess * F1_SPECS.barrierOverCapDecelRate
+          );
+          const drop = Math.min(excess, decelMs2 * dt);
+          p.vx -= barrier.tx * drop * tanSign;
+          p.vz -= barrier.tz * drop * tanSign;
+        } else {
+          const dvTan = Math.min(absVTan, (F1_SPECS.barrierLowSpeedDragN / F1_SPECS.massKg) * dt);
+          p.vx -= barrier.tx * dvTan * tanSign;
+          p.vz -= barrier.tz * dvTan * tanSign;
+        }
       }
     }
 
