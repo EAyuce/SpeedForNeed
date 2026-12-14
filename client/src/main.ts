@@ -1,16 +1,16 @@
 import {
   CAR_COLORS,
+  NET_CLIENT_SEND_HZ,
   type PlayerState,
   type RaceConfig,
   type RacePhase,
 } from '../../shared/types';
 import { THEME_LIST, THEMES } from '../../shared/themes';
 import { getTrackData, TRACK_LIST } from '../../shared/track';
-import { computeF1Gear, F1_SPECS } from '../../shared/vehicleSpecs';
+import { computeF1Gear } from '../../shared/vehicleSpecs';
 import { CAR_SCALE } from '../../shared/physicsCollision';
 import {
   CAMERA_MODE_LABELS,
-  CAMERA_MODE_SHORT_LABELS,
   GameRenderer,
 } from './graphics/renderer';
 import { LocalCarPhysics, type ControlInput } from './physics/carPhysics';
@@ -49,19 +49,8 @@ const hudLeaderboard = document.getElementById('hud-leaderboard')!;
 const hudToast = document.getElementById('hud-toast')!;
 const hudGear = document.getElementById('hud-gear')!;
 const hudSpeed = document.getElementById('hud-speed')!;
-const hudGForce = document.getElementById('hud-gforce')!;
 const hudNitroPct = document.getElementById('hud-nitro-pct')!;
 const hudNitroFill = document.getElementById('hud-nitro-fill')!;
-const tagHarvest = document.getElementById('tag-harvest')!;
-const tagNitro = document.getElementById('tag-nitro')!;
-const tagWet = document.getElementById('tag-wet')!;
-const tagUndersteer = document.getElementById('tag-understeer')!;
-const tagOfftrack = document.getElementById('tag-offtrack')!;
-const tagCollision = document.getElementById('tag-collision')!;
-const btnCam = document.getElementById('btn-cam') as HTMLButtonElement;
-const btnLine = document.getElementById('btn-line') as HTMLButtonElement;
-const btnObb = document.getElementById('btn-obb') as HTMLButtonElement;
-const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
 const btnHudLobby = document.getElementById('btn-hud-lobby') as HTMLButtonElement;
 
 const finishOverlay = document.getElementById('finish-overlay')!;
@@ -131,17 +120,12 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'KeyC' && phase !== 'lobby') {
     const mode = renderer.cycleCameraMode();
-    btnCam.textContent = `📷 ${CAMERA_MODE_SHORT_LABELS[mode]}`;
     showToast(`Kamera: ${CAMERA_MODE_LABELS[mode]}`);
   } else if (e.code === 'KeyL' && phase !== 'lobby') {
     const on = renderer.toggleRacingLine();
-    btnLine.textContent = on ? '🛣 Çizgi: Açık' : '🛣 Çizgi: Kapalı';
-    btnLine.classList.toggle('active', on);
     showToast(on ? 'Dinamik Yarış Çizgisi Açık' : 'Dinamik Yarış Çizgisi Kapalı');
   } else if (e.code === 'KeyB' && phase !== 'lobby') {
     const on = renderer.toggleDebugOBB();
-    btnObb.textContent = on ? '🧊 OBB: Açık' : '🧊 OBB: Kapalı';
-    btnObb.classList.toggle('active', on);
     showToast(on ? 'SAT / OBB Çarpışma Kutuları Açık' : 'SAT / OBB Çarpışma Kutuları Kapalı');
   } else if (e.code === 'KeyM') {
     toggleMute();
@@ -180,7 +164,9 @@ function readControls(): ControlInput {
 function toggleMute(): void {
   const next = !sound.isMuted();
   sound.setMuted(next);
-  btnMute.textContent = next ? '🔇 Sessiz' : '🔊 Ses';
+  if (phase !== 'lobby') {
+    showToast(next ? 'Ses Kapalı' : 'Ses Açık', 1200);
+  }
 }
 
 function showToast(text: string, durationMs = 1700): void {
@@ -501,26 +487,6 @@ function initStaticLobbyControls(): void {
   btnHudLobby.addEventListener('click', () => {
     lan.send({ type: 'return_lobby' });
   });
-
-  btnCam.addEventListener('click', () => {
-    const mode = renderer.cycleCameraMode();
-    btnCam.textContent = `📷 ${CAMERA_MODE_SHORT_LABELS[mode]}`;
-    showToast(`Kamera: ${CAMERA_MODE_LABELS[mode]}`);
-  });
-
-  btnLine.addEventListener('click', () => {
-    const on = renderer.toggleRacingLine();
-    btnLine.textContent = on ? '🛣 Çizgi: Açık' : '🛣 Çizgi: Kapalı';
-    btnLine.classList.toggle('active', on);
-  });
-
-  btnObb.addEventListener('click', () => {
-    const on = renderer.toggleDebugOBB();
-    btnObb.textContent = on ? '🧊 OBB: Açık' : '🧊 OBB: Kapalı';
-    btnObb.classList.toggle('active', on);
-  });
-
-  btnMute.addEventListener('click', toggleMute);
 }
 
 function renderLanUrls(): void {
@@ -629,22 +595,11 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
     hudGear.textContent = gear;
   }
 
-  const gVal = s.longG ?? 0;
-  const latVal = Math.abs(s.latG ?? 0);
-  const gradePct = Math.round((s.slope ?? 0) * 100);
-  const bankDeg = Math.round(((s.bank ?? 0) * 180) / Math.PI);
-  const gradeSuffix =
-    Math.abs(gradePct) >= 1 ? ` · EĞİM ${gradePct > 0 ? '+' : ''}${gradePct}%` : '';
-  const bankSuffix =
-    Math.abs(bankDeg) >= 2 ? ` · YATIK ${bankDeg > 0 ? '+' : ''}${bankDeg}°` : '';
-  hudGForce.textContent = `İVME ${gVal >= 0 ? '+' : ''}${gVal.toFixed(1)}G · YANAL ${latVal.toFixed(1)}G${gradeSuffix}${bankSuffix}`;
-
-  const ersPct = Math.round(s.nitroAmount);
-  if (ersPct !== lastNitroShown) {
-    lastNitroShown = ersPct;
-    const mj = ((ersPct / 100) * F1_SPECS.ersMaxEnergyMj).toFixed(1);
-    hudNitroPct.textContent = `${mj} MJ · ${ersPct}%`;
-    hudNitroFill.style.width = `${ersPct}%`;
+  const nitroPct = Math.round(s.nitroAmount);
+  if (nitroPct !== lastNitroShown) {
+    lastNitroShown = nitroPct;
+    hudNitroPct.textContent = `${nitroPct}%`;
+    hudNitroFill.style.width = `${nitroPct}%`;
   }
   hudNitroFill.classList.toggle('charging', Boolean(s.isHarvesting));
 
@@ -656,17 +611,7 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
   }
 
   hudTime.textContent = formatTime(raceElapsedMs);
-
-  const activeTheme = THEMES[config.theme] ?? THEMES.night;
-  const isAqua = Boolean(s.isAquaplaning);
-  tagHarvest.classList.toggle('on', Boolean(s.isHarvesting));
-  tagNitro.classList.toggle('on', s.isNitro);
-  tagWet.textContent = isAqua ? 'AQUAPLANING!' : activeTheme.isRainy ? `ISLAK %${Math.round(activeTheme.gripMultiplier * 100)}` : 'KURU ZEMİN';
-  tagWet.classList.toggle('on', activeTheme.isRainy);
-  tagWet.classList.toggle('aqua', isAqua);
-  tagUndersteer.classList.toggle('on', Boolean(s.isUndersteering));
-  tagOfftrack.classList.toggle('on', Boolean(s.isOffTrack));
-  tagCollision.classList.toggle('on', (!spectated && collisionFlashTimer > 0) || Boolean(s.isScrapingWall));
+  btnHudLobby.classList.toggle('hidden', !isLocalHost());
 
   const shownRank = spectated
     ? spectated.rank
@@ -720,11 +665,13 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
 
 // --- Main Fixed-Timestep Simulation + Render Loop ---
 const FIXED_DT = 1 / 60;
+const PHYSICS_STEPS_PER_SEND = Math.max(1, Math.round(60 / NET_CLIENT_SEND_HZ));
 let accumulator = 0;
 let lastFrameTime = performance.now();
-let netSendAccum = 0;
+let physicsStepCount = 0;
 const lastImpulseSentAt = new Map<string, number>();
 const lastLocalCarHitAt = new Map<string, number>();
+const activeIds = new Set<string>();
 
 function gameLoop(nowMs: number): void {
   requestAnimationFrame(gameLoop);
@@ -745,6 +692,9 @@ function gameLoop(nowMs: number): void {
 
   // Fixed-timestep physics update (60 Hz)
   if (phase === 'countdown' || phase === 'racing' || phase === 'finished') {
+    if (phase === 'racing') {
+      raceElapsedMs += rawDt * 1000;
+    }
     accumulator += rawDt;
     const input = readControls();
 
@@ -801,6 +751,23 @@ function gameLoop(nowMs: number): void {
       }
 
       accumulator -= FIXED_DT;
+      physicsStepCount++;
+
+      // Send state_update locked to every 2nd 60 Hz physics step (exact 33.33ms, zero monitor-Hz beat!)
+      // Stamp with monotonic wall-clock performance.now() so low-FPS tabs never drift behind real time!
+      if (physicsStepCount % PHYSICS_STEPS_PER_SEND === 0) {
+        lan.sendState(
+          {
+            ...physics.state,
+            lap: physics.lap,
+            checkpoint: physics.checkpoint,
+            totalProgress: physics.totalProgress,
+            finished: physics.finished,
+            finishTimeMs: physics.finishTimeMs,
+          },
+          performance.now()
+        );
+      }
     }
 
     // Emit electric ERS boost plasma trail, wet-track rooster-tail water spray, & off-track gravel dust!
@@ -852,40 +819,6 @@ function gameLoop(nowMs: number): void {
     );
     sound.updateRainAmbience(activeTheme.rainIntensity, true);
 
-    // Sync 20 Hz compact state updates to LAN server
-    netSendAccum += rawDt;
-    if (netSendAccum >= 1 / 20) {
-      netSendAccum = 0;
-      const r2 = (n: number) => Math.round(n * 100) / 100;
-      lan.sendState({
-        ...physics.state,
-        x: r2(physics.state.x),
-        y: r2(physics.state.y),
-        z: r2(physics.state.z),
-        yaw: Math.round(physics.state.yaw * 1000) / 1000,
-        slope: Math.round(physics.state.slope * 1000) / 1000,
-        bank: Math.round(physics.state.bank * 1000) / 1000,
-        vx: r2(physics.state.vx),
-        vz: r2(physics.state.vz),
-        omega: r2(physics.state.omega),
-        speed: r2(physics.state.speed),
-        steerAngle: r2(physics.state.steerAngle),
-        wheelSpin: r2(physics.state.wheelSpin),
-        nitroAmount: Math.round(physics.state.nitroAmount),
-        longG: physics.state.longG,
-        latG: physics.state.latG,
-        isUndersteering: physics.state.isUndersteering,
-        isAquaplaning: physics.state.isAquaplaning,
-        isOffTrack: physics.state.isOffTrack,
-        isScrapingWall: physics.state.isScrapingWall,
-        lap: physics.lap,
-        checkpoint: physics.checkpoint,
-        totalProgress: Math.round(physics.totalProgress * 1000) / 1000,
-        finished: physics.finished,
-        finishTimeMs: physics.finishTimeMs,
-      });
-    }
-
     // Throttle DOM HUD updates to 10 Hz (eliminates 60-144 FPS DOM thrashing!)
     hudAccum += rawDt;
     if (hudAccum >= 0.1) {
@@ -898,7 +831,7 @@ function gameLoop(nowMs: number): void {
   }
 
   // Sync 3D Car Meshes (Local + Remotes)
-  const activeIds = new Set<string>();
+  activeIds.clear();
   if (myId) {
     activeIds.add(myId);
     const localState =

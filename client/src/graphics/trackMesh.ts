@@ -334,23 +334,47 @@ export class TrackSceneBuilder {
       this.buildKarussellConcreteSlabs(track, theme);
     }
 
-    // High-contrast Minimap Track Ribbon (placed above maxElevation so hills never clip minimap!)
+    // Neutral High-Contrast Minimap Track Ribbon (placed above maxElevation so hills never clip minimap!)
+    // Neutral dark asphalt + crisp silver edge ensures every player color stands out vividly!
     const miniHalfW = Math.max(track.halfWidth * 1.45, trackSpan * 0.017);
     const miniY = track.maxElevation + 18;
-    const miniRoadGeo = buildVariableTrackRibbon(
+
+    const miniBorderGeo = buildVariableTrackRibbon(
       track,
-      () => -miniHalfW,
-      () => miniHalfW,
+      () => -miniHalfW * 1.24,
+      () => miniHalfW * 1.24,
       0,
       0.01,
       miniY
     );
-    const miniRoadMat = new THREE.MeshBasicMaterial({
-      color: theme.isRainy ? 0x38bdf8 : theme.isNight ? 0xffd166 : 0xe52521,
+    const miniBorderMat = new THREE.MeshBasicMaterial({
+      color: 0x94a3b8,
       transparent: true,
-      opacity: 0.94,
+      opacity: 0.82,
+      toneMapped: false,
+    });
+    const miniBorder = new THREE.Mesh(miniBorderGeo, miniBorderMat);
+    miniBorder.renderOrder = 1;
+    miniBorder.layers.set(1);
+    this.group.add(miniBorder);
+    this.disposables.push(miniBorderGeo, miniBorderMat);
+
+    const miniRoadGeo = buildVariableTrackRibbon(
+      track,
+      () => -miniHalfW * 0.9,
+      () => miniHalfW * 0.9,
+      0,
+      0.01,
+      miniY + 0.4
+    );
+    const miniRoadMat = new THREE.MeshBasicMaterial({
+      color: 0x1e293b,
+      transparent: true,
+      opacity: 0.96,
+      toneMapped: false,
     });
     const miniRoad = new THREE.Mesh(miniRoadGeo, miniRoadMat);
+    miniRoad.renderOrder = 2;
     miniRoad.layers.set(1);
     this.group.add(miniRoad);
     this.disposables.push(miniRoadGeo, miniRoadMat);

@@ -818,8 +818,8 @@ kbd {
   width: clamp(148px, 23vmin, 200px);
   height: clamp(148px, 23vmin, 200px);
   border-radius: 14px;
-  border: 1.5px solid rgba(0, 229, 255, 0.42);
-  background: rgba(6, 10, 22, 0.52);
+  border: 1.5px solid rgba(0, 229, 255, 0.45);
+  background: transparent;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
   z-index: -1;
 }
@@ -898,23 +898,9 @@ kbd {
   gap: 6px;
 }
 
-.gforce-val {
-  font-size: 11px;
-  font-weight: 700;
-  font-family: Consolas, monospace;
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
 .bar-fill.nitro.charging {
   background: linear-gradient(90deg, #00e676 0%, #69f0ae 100%);
   box-shadow: 0 0 12px rgba(0, 230, 118, 0.75);
-}
-
-.status-tag.harvest.on {
-  background: rgba(0, 230, 118, 0.24);
-  color: #9effc4;
-  box-shadow: 0 0 10px rgba(0, 230, 118, 0.45);
 }
 
 .speed-num {
@@ -931,7 +917,7 @@ kbd {
 }
 
 .bar-group {
-  margin-bottom: 10px;
+  margin-bottom: 0;
 }
 
 .bar-label {
@@ -955,48 +941,6 @@ kbd {
   background: linear-gradient(90deg, #00c6ff 0%, #b347ff 100%);
   box-shadow: 0 0 12px rgba(0, 210, 255, 0.7);
   transition: width 0.08s linear;
-}
-
-.status-tags {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 5px;
-}
-
-.status-tag {
-  text-align: center;
-  font-size: 9.5px;
-  font-weight: 800;
-  letter-spacing: 0.6px;
-  padding: 4px 2px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.28);
-  white-space: nowrap;
-}
-
-.status-tag.on {
-  background: rgba(0, 229, 255, 0.22);
-  color: #8bf7ff;
-  box-shadow: 0 0 10px rgba(0, 229, 255, 0.35);
-}
-
-.status-tag.wet.on {
-  background: rgba(56, 189, 248, 0.24);
-  color: #bae6fd;
-  box-shadow: 0 0 10px rgba(56, 189, 248, 0.4);
-}
-
-.status-tag.wet.aqua.on {
-  background: rgba(245, 158, 11, 0.34);
-  color: #fde68a;
-  box-shadow: 0 0 12px rgba(245, 158, 11, 0.55);
-}
-
-.status-tag.warn.on {
-  background: rgba(255, 59, 92, 0.28);
-  color: #ff99aa;
-  box-shadow: 0 0 10px rgba(255, 59, 92, 0.4);
 }
 
 /* FINISH MODAL */

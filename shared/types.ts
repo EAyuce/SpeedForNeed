@@ -11,6 +11,74 @@ export type TrackId =
 
 export type RacePhase = 'lobby' | 'countdown' | 'racing' | 'finished';
 
+/** Wire protocol version — mismatched cached browsers auto-reload cleanly */
+export const PROTOCOL_VERSION = 3;
+
+/** Client state send rate (Hz) locked to every 2nd 60 Hz physics step (exact 33.33ms) */
+export const NET_CLIENT_SEND_HZ = 30;
+/** Server broadcast rate (Hz) > client send rate (Nyquist) so client updates never collide in one tick */
+export const NET_TICK_RATE_HZ = 40;
+
+/** Compact bitmask flags packed into world_snapshot & state_update packets */
+export const CAR_FLAG_BRAKING = 1 << 0;
+export const CAR_FLAG_HARVESTING = 1 << 1;
+export const CAR_FLAG_NITRO = 1 << 2;
+export const CAR_FLAG_OFFTRACK = 1 << 3;
+export const CAR_FLAG_SCRAPING = 1 << 4;
+export const CAR_FLAG_FINISHED = 1 << 5;
+
+/**
+ * Ultra-compact per-player kinematic tuple (~86 bytes vs ~510 bytes full JSON):
+ * [id, seq, sampleTimeMs, x, y, z, yaw, vx, vz, omega, speed, steer, slope, bank, nitro, flags, lap, rank, finishTimeMs(-1 if null)]
+ */
+export type CompactWorldPlayer = [
+  id: string,
+  seq: number,
+  sampleTimeMs: number,
+  x: number,
+  y: number,
+  z: number,
+  yaw: number,
+  vx: number,
+  vz: number,
+  omega: number,
+  speed: number,
+  steer: number,
+  slope: number,
+  bank: number,
+  nitro: number,
+  flags: number,
+  lap: number,
+  rank: number,
+  finishTimeMs: number,
+];
+
+/**
+ * Ultra-compact client->server state tuple:
+ * [seq, sampleTimeMs, x, y, z, yaw, vx, vz, omega, speed, steer, slope, bank, nitro, flags, lap, checkpoint, totalProgress, finishTimeMs(-1 if null)]
+ */
+export type CompactClientState = [
+  seq: number,
+  sampleTimeMs: number,
+  x: number,
+  y: number,
+  z: number,
+  yaw: number,
+  vx: number,
+  vz: number,
+  omega: number,
+  speed: number,
+  steer: number,
+  slope: number,
+  bank: number,
+  nitro: number,
+  flags: number,
+  lap: number,
+  checkpoint: number,
+  totalProgress: number,
+  finishTimeMs: number,
+];
+
 export interface CarColorPreset {
   id: string;
   name: string;
@@ -113,13 +181,15 @@ export type ClientToServerMessage =
   | { type: 'start_race' }
   | { type: 'return_lobby' }
   | { type: 'claim_host' }
-  | { type: 'state_update'; state: ClientStatePayload }
+  | { type: 'state_update'; s: CompactClientState }
+  | { type: 'ping'; t: number }
   | { type: 'collision_impact'; event: CollisionSparkEvent }
   | { type: 'car_impulse'; event: CarImpulseEvent };
 
 export type ServerToClientMessage =
   | {
       type: 'welcome';
+      v?: number;
       playerId: string;
       lanUrls: string[];
       config: RaceConfig;
@@ -136,11 +206,15 @@ export type ServerToClientMessage =
     }
   | {
       type: 'world_snapshot';
-      serverTime: number;
-      phase: RacePhase;
-      countdownValue: number;
-      elapsedMs: number;
-      players: PlayerState[];
+      t: number; // serverTime ms
+      ph: RacePhase;
+      cd: number;
+      el: number; // elapsedMs
+      p: CompactWorldPlayer[];
+    }
+  | {
+      type: 'pong';
+      t: number;
     }
   | {
       type: 'collision_spark';

@@ -42,6 +42,7 @@ export class GameRenderer {
   private readonly rainOffsets: Float32Array;
   private readonly rainMat: THREE.LineBasicMaterial;
   private readonly rainCount = 1350;
+  private minimapBackdrop: THREE.Mesh | null = null;
 
   private currentTheme: ThemePalette;
   private currentTrack: TrackData;
@@ -55,6 +56,8 @@ export class GameRenderer {
   private lastCameraSampleIndex: number | undefined = undefined;
   private smoothCamPos = new THREE.Vector3(0, 12, -25);
   private smoothCamLook = new THREE.Vector3(0, 2, 0);
+  private readonly desiredCamPos = new THREE.Vector3();
+  private readonly desiredCamLook = new THREE.Vector3();
   private readonly cockpitEye = new THREE.Vector3();
   private readonly cockpitLook = new THREE.Vector3();
   private readonly cockpitUp = new THREE.Vector3(0, 1, 0);
@@ -199,7 +202,7 @@ export class GameRenderer {
     const cz = (b.minZ + b.maxZ) / 2;
     const span = Math.max(b.maxX - b.minX, b.maxZ - b.minZ) * 0.54;
     const maxElev = this.currentTrack.maxElevation;
-    this.minimapDotScale = Math.max(1, span / 170);
+    this.minimapDotScale = Math.max(0.85, span / 150);
     this.minimapCamera.left = -span;
     this.minimapCamera.right = span;
     this.minimapCamera.top = span;
@@ -207,6 +210,40 @@ export class GameRenderer {
     this.minimapCamera.position.set(cx, maxElev + 120, cz);
     this.minimapCamera.lookAt(cx, maxElev, cz);
     this.minimapCamera.updateProjectionMatrix();
+
+    // Rounded dark glass backdrop rendered BEHIND minimap road & car dots (Layer 1)
+    if (this.minimapBackdrop) {
+      this.scene.remove(this.minimapBackdrop);
+      this.minimapBackdrop.geometry.dispose();
+      (this.minimapBackdrop.material as THREE.Material).dispose();
+      this.minimapBackdrop = null;
+    }
+    const r = span * 0.155;
+    const s = span;
+    const bgShape = new THREE.Shape();
+    bgShape.moveTo(-s + r, -s);
+    bgShape.lineTo(s - r, -s);
+    bgShape.quadraticCurveTo(s, -s, s, -s + r);
+    bgShape.lineTo(s, s - r);
+    bgShape.quadraticCurveTo(s, s, s - r, s);
+    bgShape.lineTo(-s + r, s);
+    bgShape.quadraticCurveTo(-s, s, -s, s - r);
+    bgShape.lineTo(-s, -s + r);
+    bgShape.quadraticCurveTo(-s, -s, -s + r, -s);
+    const bgGeo = new THREE.ShapeGeometry(bgShape, 10);
+    bgGeo.rotateX(-Math.PI / 2);
+    const bgMat = new THREE.MeshBasicMaterial({
+      color: 0x070c18,
+      transparent: true,
+      opacity: 0.84,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.minimapBackdrop = new THREE.Mesh(bgGeo, bgMat);
+    this.minimapBackdrop.position.set(cx, maxElev + 14, cz);
+    this.minimapBackdrop.renderOrder = 0;
+    this.minimapBackdrop.layers.set(1);
+    this.scene.add(this.minimapBackdrop);
 
     // Sync car headlight, underglow & minimap dot scale with active track/theme
     for (const car of this.cars.values()) {
@@ -439,8 +476,6 @@ export class GameRenderer {
     this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 6);
     this.camera.updateProjectionMatrix();
 
-    let desiredPos: THREE.Vector3;
-    let desiredLook: THREE.Vector3;
     let shakeScale = 1.0;
 
     if (this.cameraMode === 'cockpit' && cockpitVisual) {
@@ -453,44 +488,44 @@ export class GameRenderer {
       this.camera.up.set(0, 1, 0);
       const hoodZ = 0.92 * CAR_SCALE;
       const hoodY = 1.32 * CAR_SCALE;
-      desiredPos = new THREE.Vector3(
+      this.desiredCamPos.set(
         car.x + fwdX * hoodZ,
         carY + hoodY + slope * hoodZ,
         car.z + fwdZ * hoodZ
       );
-      desiredLook = new THREE.Vector3(
+      this.desiredCamLook.set(
         car.x + fwdX * 28,
         carY + 1.05 * CAR_SCALE + slope * 28,
         car.z + fwdZ * 28
       );
-      this.smoothCamPos.copy(desiredPos);
-      this.smoothCamLook.copy(desiredLook);
+      this.smoothCamPos.copy(this.desiredCamPos);
+      this.smoothCamLook.copy(this.desiredCamLook);
     } else if (this.cameraMode === 'overhead') {
       this.camera.up.set(0, 1, 0);
-      desiredPos = new THREE.Vector3(car.x - fwdX * 14, carY + 34, car.z - fwdZ * 14);
-      desiredLook = new THREE.Vector3(car.x + fwdX * 10, carY, car.z + fwdZ * 10);
+      this.desiredCamPos.set(car.x - fwdX * 14, carY + 34, car.z - fwdZ * 14);
+      this.desiredCamLook.set(car.x + fwdX * 10, carY, car.z + fwdZ * 10);
       const t = 1 - Math.exp(-dt * 8);
-      this.smoothCamPos.lerp(desiredPos, t);
-      this.smoothCamLook.lerp(desiredLook, t);
+      this.smoothCamPos.lerp(this.desiredCamPos, t);
+      this.smoothCamLook.lerp(this.desiredCamLook, t);
     } else {
       // Dynamic Chase Camera (follows 3D elevation & slope, stays cleanly below 7.6m tunnel roof!)
       this.camera.up.set(0, 1, 0);
       const backDist = 9.4 + speedRatio * 1.8 + (car.isNitro ? 1.1 : 0);
       const camHeightOffset = Math.min(5.2, Math.max(3.2, 4.25 + speedRatio * 0.4 - slope * backDist * 0.55));
-      desiredPos = new THREE.Vector3(
+      this.desiredCamPos.set(
         car.x - fwdX * backDist,
         carY + camHeightOffset,
         car.z - fwdZ * backDist
       );
-      desiredLook = new THREE.Vector3(
+      this.desiredCamLook.set(
         car.x + fwdX * 10,
         carY + 1.45 + slope * 10,
         car.z + fwdZ * 10
       );
       const tPos = 1 - Math.exp(-dt * 8.5);
       const tLook = 1 - Math.exp(-dt * 12);
-      this.smoothCamPos.lerp(desiredPos, tPos);
-      this.smoothCamLook.lerp(desiredLook, tLook);
+      this.smoothCamPos.lerp(this.desiredCamPos, tPos);
+      this.smoothCamLook.lerp(this.desiredCamLook, tLook);
     }
 
     // Apply collision camera shake

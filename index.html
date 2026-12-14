@@ -88,9 +88,9 @@
             <section class="panel controls-summary">
               <div class="keys-row">
                 <span><kbd>W</kbd><kbd>A</kbd><kbd>D</kbd> Gaz & Yön</span>
-                <span><kbd>Space</kbd> Fren (ERS Şarj)</span>
+                <span><kbd>Space</kbd> Fren (Nitro Şarj)</span>
                 <span><kbd>S</kbd> Fren / Geri</span>
-                <span><kbd>Shift</kbd> F1 ERS (+120 kW)</span>
+                <span><kbd>Shift</kbd> Nitro</span>
                 <span><kbd>C</kbd> Kamera</span>
                 <span><kbd>L</kbd> Yarış Çizgisi</span>
                 <span><kbd>B</kbd> OBB/SAT</span>
@@ -137,11 +137,7 @@
           <ol id="hud-leaderboard" class="leaderboard-list"></ol>
         </div>
         <div class="hud-pills">
-          <button id="btn-cam" class="hud-pill" title="Kamera Değiştir (C)">📷 Takip</button>
-          <button id="btn-line" class="hud-pill active" title="Dinamik Yarış Çizgisi (L)">🛣 Çizgi: Açık</button>
-          <button id="btn-obb" class="hud-pill" title="SAT/OBB Çarpışma Kutuları (B)">🧊 OBB: Kapalı</button>
-          <button id="btn-mute" class="hud-pill" title="Ses Aç/Kapat (M)">🔊 Ses</button>
-          <button id="btn-hud-lobby" class="hud-pill danger hidden" title="Lobiye Dön">↩ Lobi</button>
+          <button id="btn-hud-lobby" class="hud-pill danger hidden" title="Lobiye Dön">↩ Lobiye Dön</button>
         </div>
       </div>
 
@@ -165,7 +161,7 @@
         <span class="minimap-label">MİNİ-HARİTA (ORTOGRAFİK)</span>
       </div>
 
-      <!-- Bottom Right: F1 Telemetry Speedometer + ERS Battery Bar -->
+      <!-- Bottom Right: Speedometer + Nitro Bar -->
       <div class="hud-bottom-right">
         <div class="speedo-card">
           <div class="speedo-main">
@@ -178,25 +174,16 @@
                 <span id="hud-speed" class="speed-num">0</span>
                 <span class="speed-unit">KM/H</span>
               </div>
-              <span id="hud-gforce" class="gforce-val">0.0 G</span>
             </div>
           </div>
           <div class="bar-group">
             <div class="bar-label">
-              <span>F1 ERS <kbd>Shift</kbd></span>
-              <span id="hud-nitro-pct">4.0 MJ · 100%</span>
+              <span>NİTRO <kbd>Shift</kbd></span>
+              <span id="hud-nitro-pct">100%</span>
             </div>
             <div class="bar-track">
               <div id="hud-nitro-fill" class="bar-fill nitro"></div>
             </div>
-          </div>
-          <div class="status-tags">
-            <span id="tag-harvest" class="status-tag harvest">ERS ŞARJ</span>
-            <span id="tag-nitro" class="status-tag">ERS +120kW</span>
-            <span id="tag-wet" class="status-tag wet">ISLAK ZEMİN</span>
-            <span id="tag-understeer" class="status-tag warn">KAYMA!</span>
-            <span id="tag-offtrack" class="status-tag warn">PİST DIŞI</span>
-            <span id="tag-collision" class="status-tag warn">ÇARPIŞMA</span>
           </div>
         </div>
       </div>
