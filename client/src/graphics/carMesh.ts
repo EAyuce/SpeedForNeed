@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { CarKinematics } from '../../../shared/types';
 import { createPoseMatrix, worldToLocalVelocity } from '../../../shared/mathMatrix';
 import { CAR_HALF_L, CAR_HALF_W, CAR_SCALE } from '../../../shared/physicsCollision';
+import { computeF1Gear } from '../../../shared/vehicleSpecs';
 import { createNitroFlameMaterial } from './shaders';
 
 // Physical car dimensions shared with OBB collision engine
@@ -155,12 +156,21 @@ export class CarVisual {
   private readonly cabinGlass: THREE.Mesh;
   private cockpitGroup: THREE.Group | null = null;
   private steeringWheelSpin: THREE.Group | null = null;
+  private cockpitLight: THREE.PointLight | null = null;
+  private dashCanvas: HTMLCanvasElement | null = null;
+  private dashCtx: CanvasRenderingContext2D | null = null;
+  private dashTexture: THREE.CanvasTexture | null = null;
+  private lastDashDrawTime = -1;
+  private lastDashKey = '';
+  private wiperPivots: THREE.Group[] = [];
+  private isRainyWeather = false;
   private readonly cockpitEyeAnchor: THREE.Object3D;
   private readonly cockpitLookAnchor: THREE.Object3D;
   private readonly cockpitUpAnchor: THREE.Object3D;
   private readonly rpmLedMats: THREE.MeshStandardMaterial[] = [];
   private wheelErsMat: THREE.MeshStandardMaterial | null = null;
   private dashAccentMat: THREE.MeshStandardMaterial | null = null;
+  private rollCageMat: THREE.MeshStandardMaterial | null = null;
   private readonly frontWheelPivots: THREE.Group[] = [];
   private readonly wheelMeshes: THREE.Object3D[] = [];
   private readonly bodyMat: THREE.MeshStandardMaterial;
@@ -280,15 +290,15 @@ export class CarVisual {
     // Cockpit Camera Anchors attached directly to chassisGroup (zero jitter with body roll/pitch!)
     const driverX = 0.22;
     this.cockpitEyeAnchor = new THREE.Object3D();
-    this.cockpitEyeAnchor.position.set(driverX, 1.13, 0.04);
+    this.cockpitEyeAnchor.position.set(driverX, 1.18, 0.02);
     this.chassisGroup.add(this.cockpitEyeAnchor);
 
     this.cockpitLookAnchor = new THREE.Object3D();
-    this.cockpitLookAnchor.position.set(driverX, 1.07, 26.0);
+    this.cockpitLookAnchor.position.set(driverX, 1.1, 26.0);
     this.chassisGroup.add(this.cockpitLookAnchor);
 
     this.cockpitUpAnchor = new THREE.Object3D();
-    this.cockpitUpAnchor.position.set(driverX, 2.13, 0.04);
+    this.cockpitUpAnchor.position.set(driverX, 2.18, 0.02);
     this.chassisGroup.add(this.cockpitUpAnchor);
 
     // Front splitter & rear diffuser
@@ -519,7 +529,7 @@ export class CarVisual {
     this.root.add(this.minimapMarker);
   }
 
-  /** Lazily builds the 3D interior cockpit ONLY when cockpit camera is first activated for this car */
+  /** Lazily builds the detailed GT3 / Supercar 3D interior cockpit ONLY when cockpit camera is activated */
   private ensureCockpitBuilt(): void {
     if (this.cockpitGroup) return;
 
@@ -531,10 +541,45 @@ export class CarVisual {
     this.dashAccentMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(this.currentColor),
       emissive: new THREE.Color(this.currentColor),
-      emissiveIntensity: 1.1,
-      roughness: 0.3,
+      emissiveIntensity: 1.35,
+      roughness: 0.25,
     });
     this.ownDisposables.push(this.dashAccentMat);
+
+    this.rollCageMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(this.currentColor),
+      metalness: 0.58,
+      roughness: 0.3,
+    });
+    this.ownDisposables.push(this.rollCageMat);
+
+    const carbonWeaveMat = new THREE.MeshStandardMaterial({
+      color: 0x1c212e,
+      metalness: 0.52,
+      roughness: 0.34,
+    });
+    const leatherMat = new THREE.MeshStandardMaterial({
+      color: 0x13161f,
+      metalness: 0.14,
+      roughness: 0.78,
+    });
+    const gripMat = new THREE.MeshStandardMaterial({
+      color: 0x10131a,
+      metalness: 0.08,
+      roughness: 0.94,
+    });
+    const ventMat = new THREE.MeshStandardMaterial({
+      color: 0x090b10,
+      metalness: 0.3,
+      roughness: 0.65,
+    });
+    const stitchRedMat = new THREE.MeshStandardMaterial({
+      color: 0xff2845,
+      emissive: 0x660b18,
+      emissiveIntensity: 0.6,
+      roughness: 0.35,
+    });
+    this.ownDisposables.push(carbonWeaveMat, leatherMat, gripMat, ventMat, stitchRedMat);
 
     const addBox = (
       w: number,
@@ -554,17 +599,101 @@ export class CarVisual {
       return mesh;
     };
 
+    const addCyl = (
+      rt: number,
+      rb: number,
+      len: number,
+      seg: number,
+      mat: THREE.Material,
+      x: number,
+      y: number,
+      z: number,
+      parent: THREE.Object3D = group
+    ): THREE.Mesh => {
+      const geo = new THREE.CylinderGeometry(rt, rb, len, seg);
+      this.ownDisposables.push(geo);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(x, y, z);
+      parent.add(mesh);
+      return mesh;
+    };
+
+    const addTube = (
+      pA: THREE.Vector3,
+      pB: THREE.Vector3,
+      radius: number,
+      mat: THREE.Material,
+      parent: THREE.Object3D = group
+    ): THREE.Mesh => {
+      const dir = new THREE.Vector3().subVectors(pB, pA);
+      const len = dir.length();
+      const geo = new THREE.CylinderGeometry(radius, radius, len, 10);
+      this.ownDisposables.push(geo);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.copy(pA).addScaledVector(dir, 0.5);
+      mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+      parent.add(mesh);
+      return mesh;
+    };
+
     const driverX = 0.22;
-    addBox(1.62, 0.32, 0.44, shared.alcantaraMat, 0, 0.78, 0.64);
-    addBox(1.56, 0.015, 0.024, this.dashAccentMat, 0, 0.925, 0.425);
-    addBox(0.42, 0.08, 0.22, shared.carbonMat, driverX, 0.96, 0.58);
 
-    const screen = addBox(0.35, 0.095, 0.02, shared.screenMat, driverX, 0.935, 0.485);
-    screen.rotation.x = -0.18;
+    // Subtle interior fill light so carbon fiber, Alcantara & metallic switches read richly at night
+    this.cockpitLight = new THREE.PointLight(0xdbeafe, 1.55, 2.8, 1.6);
+    this.cockpitLight.position.set(0.06, 1.24, 0.22);
+    group.add(this.cockpitLight);
 
-    const ledGeo = new THREE.BoxGeometry(0.032, 0.014, 0.014);
+    // --- 1. Multi-Tier Sculpted Alcantara & Carbon Dashboard (sits cleanly above lowerBody y=0.84) ---
+    // Lower fascia base above cabin floor
+    addBox(1.62, 0.09, 0.38, leatherMat, 0, 0.885, 0.67);
+    // Upper sculpted Alcantara dash pad (gently sloped forward toward windshield)
+    const upperDash = addBox(1.62, 0.095, 0.42, shared.alcantaraMat, 0, 0.945, 0.67);
+    upperDash.rotation.x = 0.06;
+    // Carbon fiber mid-trim fascia strip (rear face at z=0.455 -> ample clearance behind steering wheel!)
+    addBox(1.58, 0.058, 0.036, carbonWeaveMat, 0, 0.918, 0.473);
+    // Full-width glowing ambient accent light strip across the dashboard
+    addBox(1.56, 0.01, 0.02, this.dashAccentMat, 0, 0.955, 0.462);
+    // Subtle top contrast stitching line
+    addBox(1.52, 0.006, 0.01, stitchRedMat, 0, 0.992, 0.488);
+
+    // Sculpted Anti-Glare Instrument Binnacle Hood over driver cluster
+    addBox(0.44, 0.026, 0.22, shared.alcantaraMat, driverX, 1.115, 0.59);
+    const hoodLeft = addBox(0.022, 0.13, 0.2, shared.alcantaraMat, driverX + 0.21, 1.05, 0.59);
+    hoodLeft.rotation.z = 0.14;
+    const hoodRight = addBox(0.022, 0.13, 0.2, shared.alcantaraMat, driverX - 0.21, 1.05, 0.59);
+    hoodRight.rotation.z = -0.14;
+    // Recessed brushed aluminum cluster bezel
+    addBox(0.39, 0.125, 0.018, shared.metalAccentMat, driverX, 1.052, 0.535);
+    addBox(0.37, 0.11, 0.02, ventMat, driverX, 1.052, 0.532);
+
+    // --- 2. Live Digital OLED Instrument Cluster (Canvas-Rendered Telemetry!) ---
+    const dashCanvas = document.createElement('canvas');
+    dashCanvas.width = 512;
+    dashCanvas.height = 192;
+    this.dashCanvas = dashCanvas;
+    this.dashCtx = dashCanvas.getContext('2d')!;
+    this.dashTexture = new THREE.CanvasTexture(dashCanvas);
+    this.dashTexture.colorSpace = THREE.SRGBColorSpace;
+    this.ownDisposables.push(this.dashTexture);
+
+    const dashScreenMat = new THREE.MeshBasicMaterial({
+      map: this.dashTexture,
+      toneMapped: false,
+    });
+    this.ownDisposables.push(dashScreenMat);
+
+    const dashScreenGeo = new THREE.PlaneGeometry(0.355, 0.104);
+    this.ownDisposables.push(dashScreenGeo);
+    const dashScreen = new THREE.Mesh(dashScreenGeo, dashScreenMat);
+    dashScreen.position.set(driverX, 1.052, 0.52);
+    dashScreen.rotation.y = Math.PI;
+    dashScreen.rotation.x = 0.12;
+    group.add(dashScreen);
+
+    // Dash-top 9-LED Sequential Shift Light Bar above screen
+    const ledGeo = new THREE.BoxGeometry(0.022, 0.01, 0.01);
     this.ownDisposables.push(ledGeo);
-    for (let i = 0; i < 7; i++) {
+    for (let i = 0; i < 9; i++) {
       const ledMat = new THREE.MeshStandardMaterial({
         color: 0x1e293b,
         emissive: 0x111827,
@@ -573,79 +702,446 @@ export class CarVisual {
       this.rpmLedMats.push(ledMat);
       this.ownDisposables.push(ledMat);
       const led = new THREE.Mesh(ledGeo, ledMat);
-      const offset = (3 - i) * 0.042;
-      led.position.set(driverX + offset, 0.976, 0.472);
+      const offset = (4 - i) * 0.034;
+      led.position.set(driverX + offset, 1.1, 0.506);
       group.add(led);
     }
 
-    const columnGeo = new THREE.CylinderGeometry(0.026, 0.034, 0.22, 10);
-    columnGeo.rotateX(Math.PI / 2);
-    this.ownDisposables.push(columnGeo);
-    const column = new THREE.Mesh(columnGeo, shared.carbonMat);
-    column.position.set(driverX, 0.885, 0.47);
-    group.add(column);
+    // Recessed Metallic Air Vents (Driver Left, Center Pair, Passenger Right)
+    const ventXs = [0.64, -0.05, -0.22, -0.64];
+    for (const vx of ventXs) {
+      addBox(0.11, 0.05, 0.024, shared.metalAccentMat, vx, 0.922, 0.468);
+      addBox(0.095, 0.036, 0.026, ventMat, vx, 0.922, 0.465);
+      addBox(0.09, 0.005, 0.028, shared.metalAccentMat, vx, 0.93, 0.464);
+      addBox(0.09, 0.005, 0.028, shared.metalAccentMat, vx, 0.914, 0.464);
+    }
+
+    // --- 3. Angled Center Infotainment / Telemetry Console & Sequential Shifter ---
+    const consoleGroup = new THREE.Group();
+    consoleGroup.position.set(-0.14, 0.875, 0.35);
+    group.add(consoleGroup);
+
+    // Center carbon tunnel spine (sits cleanly on top of cabin floor y=0.84)
+    addBox(0.28, 0.09, 0.92, carbonWeaveMat, 0, 0.015, -0.11, consoleGroup);
+    // Satin trim rails along center tunnel
+    addBox(0.016, 0.014, 0.88, shared.metalAccentMat, 0.135, 0.062, -0.11, consoleGroup);
+    addBox(0.016, 0.014, 0.88, shared.metalAccentMat, -0.135, 0.062, -0.11, consoleGroup);
+
+    // Tilted Center Telemetry Display (shows track/tire/brake-bias graphic!)
+    const centerScreenCanvas = document.createElement('canvas');
+    centerScreenCanvas.width = 256;
+    centerScreenCanvas.height = 160;
+    const cctx = centerScreenCanvas.getContext('2d')!;
+    cctx.fillStyle = '#07111f';
+    cctx.fillRect(0, 0, 256, 160);
+    cctx.strokeStyle = 'rgba(0, 229, 255, 0.38)';
+    cctx.lineWidth = 3;
+    cctx.strokeRect(6, 6, 244, 148);
+    cctx.fillStyle = '#00e5ff';
+    cctx.font = 'bold 16px system-ui, sans-serif';
+    cctx.fillText('APEX TELEMETRY', 18, 30);
+    cctx.fillStyle = '#94a3b8';
+    cctx.font = 'bold 12px monospace';
+    cctx.fillText('BRAKE BIAS   56.5%', 18, 58);
+    cctx.fillText('DIFF ENTRY    55%', 18, 78);
+    cctx.fillText('TIRE TEMP   94°C', 18, 98);
+    cctx.fillText('ERS MODE    RACE', 18, 118);
+    // Four tire status blocks
+    cctx.fillStyle = '#00e676';
+    cctx.fillRect(190, 48, 16, 28);
+    cctx.fillRect(216, 48, 16, 28);
+    cctx.fillRect(190, 92, 16, 28);
+    cctx.fillRect(216, 92, 16, 28);
+    cctx.fillStyle = '#38bdf8';
+    cctx.fillRect(18, 134, 214, 6);
+
+    const centerScreenTex = new THREE.CanvasTexture(centerScreenCanvas);
+    centerScreenTex.colorSpace = THREE.SRGBColorSpace;
+    const centerScreenMat = new THREE.MeshBasicMaterial({ map: centerScreenTex, toneMapped: false });
+    const centerScreenGeo = new THREE.PlaneGeometry(0.185, 0.11);
+    this.ownDisposables.push(centerScreenTex, centerScreenMat, centerScreenGeo);
+
+    const consoleBezel = addBox(0.21, 0.132, 0.022, shared.darkTrimMat, 0, 0.135, 0.175, consoleGroup);
+    consoleBezel.rotation.x = -0.26;
+    consoleBezel.rotation.y = 0.2;
+    const centerScreenMesh = new THREE.Mesh(centerScreenGeo, centerScreenMat);
+    centerScreenMesh.position.set(0, 0, -0.013);
+    centerScreenMesh.rotation.y = Math.PI;
+    consoleBezel.add(centerScreenMesh);
+
+    // Racing Switch Panel (Illuminated START button + metallic toggle switches)
+    const startBtnMat = new THREE.MeshStandardMaterial({
+      color: 0xff1e38,
+      emissive: 0xff1e38,
+      emissiveIntensity: 1.8,
+      roughness: 0.2,
+    });
+    this.ownDisposables.push(startBtnMat);
+    const startBtn = addCyl(0.016, 0.016, 0.014, 14, startBtnMat, 0.07, 0.068, 0.1, consoleGroup);
+    startBtn.rotation.x = 0.12;
+    for (let s = 0; s < 4; s++) {
+      const sw = addCyl(0.005, 0.006, 0.022, 8, shared.metalAccentMat, 0.01 - s * 0.032, 0.072, 0.1, consoleGroup);
+      sw.rotation.x = 0.35;
+    }
+
+    // Sequential Racing Shifter Lever (Carbon stalk + machined aluminum knob)
+    addBox(0.068, 0.016, 0.105, shared.darkTrimMat, 0.03, 0.065, -0.02, consoleGroup);
+    const shifterShaft = addCyl(0.008, 0.01, 0.15, 10, shared.metalAccentMat, 0.03, 0.138, -0.02, consoleGroup);
+    shifterShaft.rotation.x = -0.14;
+    const shifterKnob = addCyl(0.017, 0.014, 0.044, 12, carbonWeaveMat, 0.03, 0.215, -0.032, consoleGroup);
+    shifterKnob.rotation.x = -0.14;
+    const shifterCap = addCyl(0.015, 0.015, 0.008, 12, stitchRedMat, 0.03, 0.237, -0.035, consoleGroup);
+    shifterCap.rotation.x = -0.14;
+
+    // --- 4. Sculpted Carbon-Fiber GT3 Steering Wheel (100% clear of lowerBody y=0.84 & dash z=0.455!) ---
+    addTube(
+      new THREE.Vector3(driverX, 0.992, 0.355),
+      new THREE.Vector3(driverX, 0.955, 0.515),
+      0.028,
+      carbonWeaveMat
+    );
 
     const steeringWheelMount = new THREE.Group();
-    steeringWheelMount.position.set(driverX, 0.885, 0.37);
-    steeringWheelMount.rotation.x = -0.22;
+    steeringWheelMount.position.set(driverX, 0.992, 0.34);
+    // Positive X tilt angles the steering wheel face naturally UPWARD toward the driver's eyes
+    steeringWheelMount.rotation.x = 0.2;
     group.add(steeringWheelMount);
 
     const spin = new THREE.Group();
     this.steeringWheelSpin = spin;
     steeringWheelMount.add(spin);
 
-    const rimGeo = new THREE.TorusGeometry(0.135, 0.017, 10, 28);
-    this.ownDisposables.push(rimGeo);
-    spin.add(new THREE.Mesh(rimGeo, shared.alcantaraMat));
+    // Sculpted 300mm D-shaped GT3 wheel rim (lowest point y=0.855 -> never clips into lowerBody y=0.84!)
+    const rimRadius = 0.118;
+    const upperArcGeo = new THREE.TorusGeometry(rimRadius, 0.015, 12, 32, Math.PI * 1.56);
+    this.ownDisposables.push(upperArcGeo);
+    const upperArc = new THREE.Mesh(upperArcGeo, carbonWeaveMat);
+    upperArc.rotation.z = -Math.PI * 0.28;
+    spin.add(upperArc);
 
-    addBox(0.024, 0.038, 0.038, shared.topMarkerMat, 0, 0.135, 0, spin);
-    addBox(0.115, 0.022, 0.014, shared.metalAccentMat, 0.065, -0.01, 0, spin);
-    addBox(0.115, 0.022, 0.014, shared.metalAccentMat, -0.065, -0.01, 0, spin);
-    addBox(0.026, 0.115, 0.014, shared.metalAccentMat, 0, -0.068, 0, spin);
+    // Thick contoured Alcantara ergonomic side grips at 9-o'clock and 3-o'clock
+    for (const side of [-1, 1]) {
+      const gripGeo = new THREE.TorusGeometry(rimRadius, 0.0185, 12, 16, Math.PI * 0.44);
+      this.ownDisposables.push(gripGeo);
+      const grip = new THREE.Mesh(gripGeo, gripMat);
+      grip.rotation.z = side > 0 ? -Math.PI * 0.22 : Math.PI * 0.78;
+      spin.add(grip);
+    }
 
-    const hubGeo = new THREE.CylinderGeometry(0.042, 0.046, 0.028, 16);
+    // Flat-bottom carbon bar connecting left & right lower rim ends
+    addBox(0.154, 0.024, 0.022, carbonWeaveMat, 0, -0.096, 0, spin);
+    // 12-o'clock red motorsport centering ring
+    addBox(0.02, 0.034, 0.034, shared.topMarkerMat, 0, rimRadius, 0, spin);
+
+    // Carbon-fiber central faceplate & brushed titanium spokes
+    addBox(0.136, 0.078, 0.016, carbonWeaveMat, 0, -0.01, 0.002, spin);
+    addBox(0.212, 0.022, 0.012, shared.metalAccentMat, 0, -0.01, 0.005, spin);
+    addBox(0.028, 0.082, 0.012, shared.metalAccentMat, 0, -0.056, 0.005, spin);
+
+    // Central wheel boss hub
+    const hubGeo = new THREE.CylinderGeometry(0.038, 0.042, 0.028, 18);
     hubGeo.rotateX(Math.PI / 2);
     this.ownDisposables.push(hubGeo);
-    spin.add(new THREE.Mesh(hubGeo, shared.carbonMat));
+    spin.add(new THREE.Mesh(hubGeo, shared.darkTrimMat));
 
+    // Steering wheel glowing ERS status bar & race logo plate
     this.wheelErsMat = new THREE.MeshStandardMaterial({
       color: 0x00e5ff,
       emissive: 0x334155,
       emissiveIntensity: 0.4,
     });
     this.ownDisposables.push(this.wheelErsMat);
-    addBox(0.058, 0.01, 0.012, this.wheelErsMat, 0, 0.024, -0.012, spin);
+    addBox(0.06, 0.01, 0.01, this.wheelErsMat, 0, 0.022, -0.01, spin);
+    addBox(0.038, 0.012, 0.008, this.dashAccentMat, 0, -0.01, -0.014, spin);
 
+    // 6 Illuminated GT3 steering wheel function buttons (PIT, ERS, RADIO, TC, MAP, DRS)
+    const wheelButtons: Array<{ x: number; y: number; hex: number }> = [
+      { x: 0.056, y: 0.014, hex: 0xff2442 },
+      { x: 0.056, y: -0.012, hex: 0x00e5ff },
+      { x: 0.056, y: -0.036, hex: 0xffca28 },
+      { x: -0.056, y: 0.014, hex: 0x00e676 },
+      { x: -0.056, y: -0.012, hex: 0xff7b00 },
+      { x: -0.056, y: -0.036, hex: 0xe2e8f0 },
+    ];
+    for (const wb of wheelButtons) {
+      const bMat = new THREE.MeshStandardMaterial({
+        color: wb.hex,
+        emissive: wb.hex,
+        emissiveIntensity: 1.35,
+        roughness: 0.25,
+      });
+      this.ownDisposables.push(bMat);
+      const btn = addCyl(0.0075, 0.0075, 0.01, 10, bMat, wb.x, wb.y, -0.009, spin);
+      btn.rotation.x = Math.PI / 2;
+    }
+
+    // 2 Brushed Aluminum Rotary Encoders on lower steering wheel plate
+    for (const rx of [-0.032, 0.032]) {
+      const dial = addCyl(0.0105, 0.0115, 0.013, 12, shared.metalAccentMat, rx, -0.038, -0.01, spin);
+      dial.rotation.x = Math.PI / 2;
+    }
+
+    // Brushed Aluminum Shift Paddles behind the wheel spokes (- / +)
+    for (const side of [-1, 1]) {
+      const paddle = addBox(0.038, 0.058, 0.005, shared.metalAccentMat, side * 0.082, 0.005, 0.022, spin);
+      paddle.rotation.y = side * -0.18;
+    }
+
+    // --- 5. Cabin Architecture, Tubular GT3 Roll-Cage & Windshield Visor ---
     const upAxis = new THREE.Vector3(0, 1, 0);
     for (const side of [-1, 1]) {
-      const pBottom = new THREE.Vector3(side * 0.78, 0.92, 0.78);
-      const pTop = new THREE.Vector3(side * 0.74, 1.35, 0.38);
+      const pBottom = new THREE.Vector3(side * 0.79, 0.91, 0.78);
+      const pTop = new THREE.Vector3(side * 0.74, 1.35, 0.37);
       const dir = new THREE.Vector3().subVectors(pTop, pBottom);
       const len = dir.length();
-      const pillarGeo = new THREE.BoxGeometry(0.052, len, 0.06);
+      const pillarGeo = new THREE.BoxGeometry(0.056, len, 0.064);
       this.ownDisposables.push(pillarGeo);
       const pillar = new THREE.Mesh(pillarGeo, shared.alcantaraMat);
       pillar.position.copy(pBottom).addScaledVector(dir, 0.5);
       pillar.quaternion.setFromUnitVectors(upAxis, dir.normalize());
       group.add(pillar);
+
+      // Tubular GT3 Roll-Cage A-pillar bar (painted in car accent color!)
+      addTube(
+        new THREE.Vector3(side * 0.73, 0.90, 0.73),
+        new THREE.Vector3(side * 0.69, 1.325, 0.36),
+        0.018,
+        this.rollCageMat
+      );
+      // Roll-cage roof side rail extending rearward
+      addTube(
+        new THREE.Vector3(side * 0.69, 1.325, 0.36),
+        new THREE.Vector3(side * 0.69, 1.325, -0.55),
+        0.018,
+        this.rollCageMat
+      );
+    }
+    // Cross-roof roll-cage header tube
+    addTube(
+      new THREE.Vector3(-0.69, 1.325, 0.36),
+      new THREE.Vector3(0.69, 1.325, 0.36),
+      0.017,
+      this.rollCageMat
+    );
+
+    // Roof header & Alcantara headliner
+    addBox(1.52, 0.046, 0.11, shared.alcantaraMat, 0, 1.355, 0.37);
+    addBox(1.5, 0.025, 1.2, shared.alcantaraMat, 0, 1.335, -0.25);
+
+    // Tinted Racing Windshield Sunstrip Banner across top of windshield
+    const sunstripMat = new THREE.MeshBasicMaterial({
+      color: 0x050811,
+      transparent: true,
+      opacity: 0.74,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const sunstripGeo = new THREE.PlaneGeometry(1.48, 0.12);
+    this.ownDisposables.push(sunstripMat, sunstripGeo);
+    const sunstrip = new THREE.Mesh(sunstripGeo, sunstripMat);
+    sunstrip.position.set(0, 1.305, 0.425);
+    sunstrip.rotation.x = 0.72;
+    group.add(sunstrip);
+    // Subtle colored sunstrip accent line
+    const sunAccent = addBox(1.46, 0.008, 0.008, this.dashAccentMat, 0, 1.268, 0.468);
+    sunAccent.rotation.x = 0.72;
+
+    // Animated Twin Windshield Wipers (parked low on hood base, sweep smoothly in rainy weather!)
+    this.wiperPivots = [];
+    for (const wx of [0.36, -0.22]) {
+      const pivot = new THREE.Group();
+      pivot.position.set(wx, 0.985, 0.82);
+      pivot.rotation.x = -0.74;
+      const arm = addBox(0.46, 0.01, 0.012, shared.darkTrimMat, -0.22, 0.006, 0, pivot);
+      arm.rotation.z = 0.04;
+      group.add(pivot);
+      this.wiperPivots.push(pivot);
     }
 
-    addBox(1.52, 0.048, 0.1, shared.alcantaraMat, 0, 1.355, 0.37);
-    addBox(1.5, 0.025, 1.2, shared.alcantaraMat, 0, 1.33, -0.25);
-    addBox(0.02, 0.06, 0.02, shared.darkTrimMat, 0, 1.325, 0.41);
-    addBox(0.18, 0.048, 0.028, shared.alcantaraMat, 0, 1.295, 0.41);
-
-    const rearGlassGeo = new THREE.PlaneGeometry(0.16, 0.036);
+    // Sleek Aerodynamic Interior Rearview Mirror
+    addBox(0.018, 0.055, 0.02, shared.darkTrimMat, 0, 1.325, 0.415);
+    addBox(0.205, 0.052, 0.028, shared.alcantaraMat, 0, 1.292, 0.415);
+    const rearGlassGeo = new THREE.PlaneGeometry(0.185, 0.04);
     this.ownDisposables.push(rearGlassGeo);
     const rearMirrorGlass = new THREE.Mesh(rearGlassGeo, shared.mirrorGlassMat);
-    rearMirrorGlass.position.set(0, 1.295, 0.394);
+    rearMirrorGlass.position.set(0, 1.292, 0.399);
     rearMirrorGlass.rotation.y = Math.PI;
     group.add(rearMirrorGlass);
 
+    // --- 6. Sculpted Door Panels, Armrests, Handles & Bucket Seat Bolsters ---
     for (const side of [-1, 1]) {
-      addBox(0.09, 0.18, 1.25, shared.alcantaraMat, side * 0.81, 0.84, 0.12);
+      // Main door card & upper sill (sits cleanly above lowerBody y=0.84)
+      addBox(0.085, 0.16, 1.28, leatherMat, side * 0.815, 0.92, 0.14);
+      // Carbon door inlay panel
+      addBox(0.022, 0.1, 0.95, carbonWeaveMat, side * 0.77, 0.915, 0.16);
+      // Ambient door LED accent strip seamlessly continuing from dashboard (y=0.955)
+      addBox(0.014, 0.01, 0.98, this.dashAccentMat, side * 0.764, 0.955, 0.14);
+      // Sculpted padded armrest
+      addBox(0.065, 0.04, 0.56, shared.alcantaraMat, side * 0.755, 0.865, 0.08);
+      // Brushed metal door release pull handle
+      addBox(0.018, 0.02, 0.09, shared.metalAccentMat, side * 0.755, 0.915, 0.36);
+
+      // Bucket Seat Shoulder Bolsters (Passenger seat + driver peripheral wing)
+      const seatX = side > 0 ? driverX : -0.34;
+      addBox(0.08, 0.34, 0.12, shared.alcantaraMat, seatX + 0.21, 0.98, -0.22);
+      addBox(0.08, 0.34, 0.12, shared.alcantaraMat, seatX - 0.21, 0.98, -0.22);
+      addBox(0.36, 0.38, 0.09, carbonWeaveMat, seatX, 0.98, -0.28);
     }
-    addBox(0.24, 0.2, 0.92, shared.carbonMat, -0.14, 0.78, 0.16);
+
+    // Draw initial cluster telemetry frame
+    this.drawDashboardTelemetry({
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      slope: 0,
+      bank: 0,
+      vx: 0,
+      vz: 0,
+      omega: 0,
+      speed: 0,
+      steerAngle: 0,
+      wheelSpin: 0,
+      isBraking: false,
+      isHarvesting: false,
+      isUndersteering: false,
+      isAquaplaning: false,
+      isOffTrack: false,
+      isScrapingWall: false,
+      isDrifting: false,
+      isNitro: false,
+      nitroAmount: 100,
+      longG: 0,
+      latG: 0,
+    });
+  }
+
+  private drawDashboardTelemetry(state: CarKinematics): void {
+    const ctx = this.dashCtx;
+    const tex = this.dashTexture;
+    if (!ctx || !tex) return;
+
+    const kmhSigned = state.speed * 3.6;
+    const kmh = Math.round(Math.abs(kmhSigned));
+    const gear = kmh < 2 ? 'N' : kmhSigned < -1 ? 'R' : String(computeF1Gear(kmh));
+    const ersPct = Math.max(0, Math.min(100, Math.round(state.nitroAmount)));
+    const latG = Math.round(Math.abs(state.latG) * 10) / 10;
+    const speedRatio = Math.min(1, Math.abs(state.speed) / 96);
+    const rpmBars = Math.round(speedRatio * 18);
+
+    const key = `${kmh}|${gear}|${ersPct}|${rpmBars}|${state.isNitro ? 1 : 0}|${state.isBraking ? 1 : 0}|${state.isHarvesting ? 1 : 0}|${state.isAquaplaning ? 1 : 0}|${latG}`;
+    if (key === this.lastDashKey) return;
+    this.lastDashKey = key;
+
+    // Dark motorsport OLED background
+    ctx.fillStyle = '#050a14';
+    ctx.fillRect(0, 0, 512, 192);
+
+    // Subtle scanline / tech border
+    ctx.strokeStyle = state.isNitro ? '#00e5ff' : 'rgba(148, 163, 184, 0.32)';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(4, 4, 504, 184);
+
+    // Top 18-segment sweeping RPM Bar
+    const segCount = 18;
+    const segW = 22;
+    const segGap = 4;
+    const startX = 24;
+    for (let i = 0; i < segCount; i++) {
+      const lit = i < rpmBars;
+      let fill = '#162033';
+      if (state.isNitro && lit) {
+        fill = '#00e5ff';
+      } else if (lit) {
+        fill = i < 9 ? '#00e676' : i < 14 ? '#ffca28' : '#ff2442';
+      }
+      ctx.fillStyle = fill;
+      const h = 14 + Math.min(10, Math.floor(i * 0.6));
+      ctx.fillRect(startX + i * (segW + segGap), 36 - h, segW, h);
+    }
+
+    // Left panel: Digital KM/H readout
+    ctx.fillStyle = '#64748b';
+    ctx.font = 'bold 16px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('SPEED', 26, 74);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 58px monospace';
+    ctx.fillText(String(kmh).padStart(3, ' '), 22, 134);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 16px system-ui, sans-serif';
+    ctx.fillText('KM/H', 26, 162);
+
+    // Braking / Wet warning pill on lower left
+    if (state.isBraking) {
+      ctx.fillStyle = '#ff2442';
+      ctx.fillRect(92, 144, 64, 22);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 14px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('BRAKE', 124, 160);
+    } else if (state.isAquaplaning) {
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(92, 144, 64, 22);
+      ctx.fillStyle = '#04121f';
+      ctx.font = 'bold 14px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('WET', 124, 160);
+    }
+
+    // Center Badge: Giant Bold Gear Indicator
+    ctx.fillStyle = state.isNitro ? 'rgba(0, 229, 255, 0.16)' : 'rgba(255, 255, 255, 0.05)';
+    ctx.strokeStyle = state.isNitro ? '#00e5ff' : this.currentColor;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(198, 56, 116, 114, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('GEAR', 256, 76);
+
+    ctx.fillStyle = state.isNitro ? '#00e5ff' : '#ffffff';
+    ctx.font = 'bold 76px monospace';
+    ctx.fillText(gear, 256, 152);
+
+    // Right panel: ERS Battery + Live G-Force
+    ctx.textAlign = 'left';
+    ctx.fillStyle = state.isNitro ? '#00e5ff' : state.isHarvesting ? '#00e676' : '#64748b';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.fillText(state.isNitro ? 'ERS BOOST' : state.isHarvesting ? 'ERS REGEN' : 'ERS BATT', 334, 74);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 24px monospace';
+    ctx.fillText(`${ersPct}%`, 486, 76);
+
+    // ERS Bar track + fill
+    ctx.fillStyle = '#142033';
+    ctx.fillRect(334, 88, 152, 20);
+    ctx.fillStyle = state.isNitro ? '#00e5ff' : state.isHarvesting ? '#00e676' : '#38bdf8';
+    ctx.fillRect(334, 88, Math.round(1.52 * ersPct), 20);
+
+    // Live Lateral G-Force readout
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#64748b';
+    ctx.font = 'bold 14px system-ui, sans-serif';
+    ctx.fillText('LAT G', 334, 142);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = latG >= 2.4 ? '#ffca28' : '#e2e8f0';
+    ctx.font = 'bold 26px monospace';
+    ctx.fillText(`${latG.toFixed(1)}G`, 486, 146);
+
+    // Subtle status bar at bottom right
+    ctx.fillStyle = state.isOffTrack ? '#ff9800' : '#00e676';
+    ctx.fillRect(334, 160, 152, 6);
+
+    tex.needsUpdate = true;
   }
 
   private createNameSprite(name: string, colorHex: string): THREE.Sprite {
@@ -686,6 +1182,10 @@ export class CarVisual {
         this.dashAccentMat.color.set(colorHex);
         this.dashAccentMat.emissive.set(colorHex);
       }
+      if (this.rollCageMat) {
+        this.rollCageMat.color.set(colorHex);
+      }
+      this.lastDashKey = '';
       this.minimapFillMat.color.set(colorHex);
       this.minimapHaloMat.color.set(colorHex);
     }
@@ -712,7 +1212,14 @@ export class CarVisual {
     if (this.cockpitGroup) {
       this.cockpitGroup.visible = active;
     }
+    if (this.cockpitLight) {
+      this.cockpitLight.visible = active;
+    }
     this.nameSprite.visible = !this.isLocal && !active;
+  }
+
+  public setWeatherState(isRainy: boolean): void {
+    this.isRainyWeather = isRainy;
   }
 
   public getCockpitCameraPose(
@@ -792,7 +1299,7 @@ export class CarVisual {
       wheel.rotation.x = state.wheelSpin;
     }
 
-    // Cockpit steering wheel & dashboard shift LEDs (only when cockpit is active)
+    // Cockpit steering wheel, live OLED dashboard, shift LEDs & rain wipers (only when cockpit is active)
     if (this.isCockpitView && this.steeringWheelSpin && this.wheelErsMat) {
       this.steeringWheelSpin.rotation.z = -state.steerAngle * 1.45;
       const speedRatio = Math.min(1, Math.abs(state.speed) / 96);
@@ -803,9 +1310,9 @@ export class CarVisual {
           mat.emissive.setHex(0x00e5ff);
           mat.emissiveIntensity = 2.6;
         } else if (i < litCount) {
-          const hex = i < 3 ? 0x00e676 : i < 5 ? 0xffca28 : 0xff2442;
+          const hex = i < 4 ? 0x00e676 : i < 7 ? 0xffca28 : 0xff2442;
           mat.emissive.setHex(hex);
-          mat.emissiveIntensity = 2.1;
+          mat.emissiveIntensity = 2.2;
         } else {
           mat.emissive.setHex(0x111827);
           mat.emissiveIntensity = 0.25;
@@ -815,6 +1322,19 @@ export class CarVisual {
         state.isNitro ? 0x00e5ff : state.isHarvesting ? 0x00e676 : 0x334155
       );
       this.wheelErsMat.emissiveIntensity = state.isNitro ? 2.8 : state.isHarvesting ? 1.8 : 0.4;
+
+      // Throttle canvas cluster redraws to ~20 Hz (crisp & negligible CPU cost!)
+      if (timeSec - this.lastDashDrawTime >= 0.05) {
+        this.lastDashDrawTime = timeSec;
+        this.drawDashboardTelemetry(state);
+      }
+
+      // Smoothly sweep windshield wipers when raining, park flat when dry
+      const wiperAngle = this.isRainyWeather ? (Math.sin(timeSec * 5.2) * 0.5 + 0.5) * 1.15 : 0;
+      for (let w = 0; w < this.wiperPivots.length; w++) {
+        const cur = this.wiperPivots[w].rotation.z;
+        this.wiperPivots[w].rotation.z = cur + (wiperAngle - cur) * 0.25;
+      }
     }
 
     // Brake light & Nitro GLSL shader uniforms (skip rendering flame cones when idle!)
@@ -836,6 +1356,9 @@ export class CarVisual {
   public dispose(): void {
     this.nameSprite.material.map?.dispose();
     this.nameSprite.material.dispose();
+    this.dashCanvas = null;
+    this.dashCtx = null;
+    this.dashTexture = null;
     for (const item of this.ownDisposables) {
       item.dispose();
     }

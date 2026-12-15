@@ -12,12 +12,12 @@ export type TrackId =
 export type RacePhase = 'lobby' | 'countdown' | 'racing' | 'finished';
 
 /** Wire protocol version — mismatched cached browsers auto-reload cleanly */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
-/** Client state send rate (Hz) locked to every 2nd 60 Hz physics step (exact 33.33ms) */
-export const NET_CLIENT_SEND_HZ = 30;
-/** Server broadcast rate (Hz) > client send rate (Nyquist) so client updates never collide in one tick */
-export const NET_TICK_RATE_HZ = 40;
+/** Client state send rate (Hz) synced to 60 Hz physics for ultra-low-latency LAN racing */
+export const NET_CLIENT_SEND_HZ = 60;
+/** Server simulation & binary snapshot tick rate (Hz) */
+export const NET_TICK_RATE_HZ = 60;
 
 /** Compact bitmask flags packed into world_snapshot & state_update packets */
 export const CAR_FLAG_BRAKING = 1 << 0;
@@ -130,6 +130,7 @@ export interface CarKinematics {
 
 export interface PlayerState extends CarKinematics {
   id: string;
+  netId?: number;
   name: string;
   color: string;
   isHost: boolean;

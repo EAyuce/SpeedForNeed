@@ -14,12 +14,23 @@ import {
   NET_TICK_RATE_HZ,
   PROTOCOL_VERSION,
   type ClientToServerMessage,
-  type CompactWorldPlayer,
   type PlayerState,
   type RaceConfig,
   type RacePhase,
   type ServerToClientMessage,
 } from '../shared/types';
+import {
+  decodeClientStateBinary,
+  encodePlayerRelayBinary,
+  packCarFlags,
+  PLAYER_RELAY_BYTES,
+  SNAPSHOT_HEADER_BYTES,
+  SNAPSHOT_RECORD_BYTES,
+  writeSnapshotHeader,
+  writeSnapshotRecord,
+  type BinaryClientStateInput,
+  type BinaryPlayerRecord,
+} from '../shared/netProtocol';
 import { getTrackData, segmentsIntersect, TRACK_DEFINITIONS } from '../shared/track';
 import { THEMES } from '../shared/themes';
 import { F1_SPECS } from '../shared/vehicleSpecs';
@@ -41,15 +52,14 @@ const SERVER_PORT = Number(process.env.PORT || (SERVE_DIST ? 5173 : 8080));
 const PUBLIC_PORT = SERVE_DIST ? SERVER_PORT : 5173;
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
 
-// 30 Hz compact network snapshots paired with client timestamped Hermite interpolation ->
-// ultra-smooth at 60-144 FPS with ~84% smaller payloads and zero beat-frequency stutter!
+// 60 Hz binary simulation + instant zero-tick-wait human player relay on LAN!
 const TICK_RATE_HZ = Math.max(
-  15,
+  20,
   Math.min(60, Number(process.env.TICK_RATE_HZ) || NET_TICK_RATE_HZ)
 );
 const TICK_MS = 1000 / TICK_RATE_HZ;
-// Tight 8 KB backlog cap prevents lagging Wi-Fi clients from queuing seconds of stale snapshots
-const MAX_SOCKET_BACKLOG_BYTES = 8 * 1024;
+// Tight 16 KB backlog cap prevents lagging Wi-Fi clients from queuing stale snapshots
+const MAX_SOCKET_BACKLOG_BYTES = 16 * 1024;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -71,46 +81,6 @@ interface BotAIState {
 }
 
 const BOT_NAMES = ['APEX-BOT', 'TURBO-AI', 'DRIFT-X', 'NITRO-V8', 'SHADOW-GT', 'CYBER-RS', 'VOLT-99'];
-
-function r2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
-function r3(n: number): number {
-  return Math.round(n * 1000) / 1000;
-}
-
-function encodeWorldPlayer(p: PlayerState, seq: number, sampleTimeMs: number): CompactWorldPlayer {
-  let flags = 0;
-  if (p.isBraking) flags |= CAR_FLAG_BRAKING;
-  if (p.isHarvesting) flags |= CAR_FLAG_HARVESTING;
-  if (p.isNitro) flags |= CAR_FLAG_NITRO;
-  if (p.isOffTrack) flags |= CAR_FLAG_OFFTRACK;
-  if (p.isScrapingWall) flags |= CAR_FLAG_SCRAPING;
-  if (p.finished) flags |= CAR_FLAG_FINISHED;
-
-  return [
-    p.id,
-    seq,
-    sampleTimeMs,
-    r2(p.x),
-    r2(p.y ?? 0),
-    r2(p.z),
-    r3(p.yaw),
-    r2(p.vx),
-    r2(p.vz),
-    r2(p.omega),
-    r2(p.speed),
-    r2(p.steerAngle),
-    r3(p.slope ?? 0),
-    r3(p.bank ?? 0),
-    Math.round(p.nitroAmount),
-    flags,
-    p.lap,
-    p.rank,
-    p.finishTimeMs === null ? -1 : Math.round(p.finishTimeMs),
-  ];
-}
 
 function getLanUrls(): string[] {
   const virtualPattern = /virtual|vmware|vbox|wsl|hyper-v|vethernet|docker|loopback|bluetooth|tun|tap/i;
@@ -149,7 +119,72 @@ function getLanUrls(): string[] {
 }
 
 let nextId = 1;
+let nextNetId = 1;
 let botCounter = 0;
+let botSimClockMs = 0;
+
+function allocNetId(): number {
+  const id = nextNetId;
+  nextNetId = nextNetId >= 65534 ? 1 : nextNetId + 1;
+  return id;
+}
+
+// Reusable scratch buffers for zero-allocation binary hot path
+const incomingStateScratch: BinaryClientStateInput = {
+  seq: 0,
+  sampleTimeMs: 0,
+  x: 0,
+  y: 0,
+  z: 0,
+  yaw: 0,
+  vx: 0,
+  vz: 0,
+  omega: 0,
+  speed: 0,
+  steerAngle: 0,
+  slope: 0,
+  bank: 0,
+  nitroAmount: 100,
+  flags: 0,
+  lap: 1,
+  checkpoint: 0,
+  totalProgress: 0,
+  finishTimeMs: -1,
+};
+
+const relayRecScratch: BinaryPlayerRecord = {
+  netId: 0,
+  seq: 0,
+  sampleTimeMs: 0,
+  x: 0,
+  y: 0,
+  z: 0,
+  yaw: 0,
+  vx: 0,
+  vz: 0,
+  omega: 0,
+  speed: 0,
+  steerAngle: 0,
+  slope: 0,
+  bank: 0,
+  nitroAmount: 100,
+  flags: 0,
+  lap: 1,
+  rank: 1,
+  finishTimeMs: -1,
+};
+
+const relayBuf = new ArrayBuffer(PLAYER_RELAY_BYTES);
+const relayView = new DataView(relayBuf);
+const relayBytes = new Uint8Array(relayBuf);
+
+// Pre-sized snapshot buffer for up to 16 racers (16 + 16 * 72 = 1168 bytes)
+const MAX_BIN_PLAYERS = 16;
+const snapshotBuf = new ArrayBuffer(
+  SNAPSHOT_HEADER_BYTES + MAX_BIN_PLAYERS * SNAPSHOT_RECORD_BYTES
+);
+const snapshotView = new DataView(snapshotBuf);
+const snapshotBytes = new Uint8Array(snapshotBuf);
 
 let config: RaceConfig = {
   theme: 'night',
@@ -173,8 +208,47 @@ const playerSampleTimeMs = new Map<string, number>();
 function bumpPlayerSeq(id: string, sampleTimeMs?: number): number {
   const next = (playerSeq.get(id) ?? 0) + 1;
   playerSeq.set(id, next);
-  playerSampleTimeMs.set(id, sampleTimeMs !== undefined ? Math.round(sampleTimeMs) : Math.round(performance.now()));
+  playerSampleTimeMs.set(id, sampleTimeMs !== undefined ? sampleTimeMs : performance.now());
   return next;
+}
+
+function broadcastBinary(
+  bytes: Uint8Array,
+  excludeId?: string,
+  dropIfBacklogged = true
+): void {
+  for (const [id, ws] of sockets.entries()) {
+    if (id === excludeId) continue;
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    if (dropIfBacklogged && ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) continue;
+    ws.send(bytes, { binary: true });
+  }
+}
+
+function relayHumanStateImmediate(player: PlayerState, seq: number, sampleTimeMs: number): void {
+  if (sockets.size <= 1) return;
+  relayRecScratch.netId = player.netId ?? 0;
+  relayRecScratch.seq = seq;
+  relayRecScratch.sampleTimeMs = sampleTimeMs;
+  relayRecScratch.x = player.x;
+  relayRecScratch.y = player.y ?? 0;
+  relayRecScratch.z = player.z;
+  relayRecScratch.yaw = player.yaw;
+  relayRecScratch.vx = player.vx;
+  relayRecScratch.vz = player.vz;
+  relayRecScratch.omega = player.omega;
+  relayRecScratch.speed = player.speed;
+  relayRecScratch.steerAngle = player.steerAngle;
+  relayRecScratch.slope = player.slope ?? 0;
+  relayRecScratch.bank = player.bank ?? 0;
+  relayRecScratch.nitroAmount = player.nitroAmount;
+  relayRecScratch.flags = packCarFlags(player);
+  relayRecScratch.lap = player.lap;
+  relayRecScratch.rank = player.rank;
+  relayRecScratch.finishTimeMs = player.finishTimeMs === null ? -1 : Math.round(player.finishTimeMs);
+
+  encodePlayerRelayBinary(relayView, relayRecScratch);
+  broadcastBinary(relayBytes, player.id, true);
 }
 
 function sendTo(ws: WebSocket, msg: ServerToClientMessage): void {
@@ -326,6 +400,7 @@ function returnToLobby(): void {
  */
 function stepBots(dt: number, elapsedMs: number): void {
   if (phase !== 'racing' && phase !== 'finished') return;
+  botSimClockMs += dt * 1000;
   const theme = THEMES[config.theme] ?? THEMES.night;
   const track = getTrackData(config.trackId, config.theme);
   const samples = track.samples;
@@ -351,7 +426,7 @@ function stepBots(dt: number, elapsedMs: number): void {
       p.yaw += p.omega * dt;
       p.speed = Math.hypot(p.vx, p.vz);
       p.isNitro = false;
-      if (p.speed > 0.05) bumpPlayerSeq(id);
+      if (p.speed > 0.05) bumpPlayerSeq(id, botSimClockMs);
       continue;
     }
 
@@ -544,7 +619,7 @@ function stepBots(dt: number, elapsedMs: number): void {
     p.totalProgress = p.finished
       ? config.totalLaps + 1
       : (p.lap - 1) + Math.max(cpProg, p.checkpoint === 0 && splineProg > 0.8 ? 0 : splineProg);
-    bumpPlayerSeq(id);
+    bumpPlayerSeq(id, botSimClockMs);
   }
 
   // Bot-vs-Bot SAT collisions
@@ -618,9 +693,10 @@ const httpServer = http.createServer((req, res) => {
   res.end('VibeCodingNFS LAN Racing Server Active');
 });
 
-// Disable Nagle's algorithm on all incoming TCP sockets (eliminates 40-200ms Wi-Fi stutter spikes!)
+// Disable Nagle's algorithm & enable TCP keepalive on all incoming sockets (zero Wi-Fi stall!)
 httpServer.on('connection', (socket) => {
   socket.setNoDelay(true);
+  socket.setKeepAlive(true, 10000);
 });
 
 const wss = new WebSocketServer({
@@ -631,10 +707,12 @@ const aliveSockets = new WeakMap<WebSocket, boolean>();
 
 wss.on('connection', (ws, req) => {
   req.socket.setNoDelay(true);
+  req.socket.setKeepAlive(true, 10000);
   aliveSockets.set(ws, true);
   ws.on('pong', () => aliveSockets.set(ws, true));
 
   const playerId = `p${nextId++}`;
+  const netId = allocNetId();
   const defaultColor = CAR_COLORS[players.size % CAR_COLORS.length].hex;
   const track = getTrackData(config.trackId, config.theme);
   const slot = track.startingGrid[players.size % track.startingGrid.length];
@@ -642,6 +720,7 @@ wss.on('connection', (ws, req) => {
 
   const newPlayer: PlayerState = {
     id: playerId,
+    netId,
     name: `Sürücü ${nextId - 1}`,
     color: defaultColor,
     isHost: isFirstHuman,
@@ -693,16 +772,55 @@ wss.on('connection', (ws, req) => {
   });
   broadcastLobby();
 
-  ws.on('message', (data) => {
+  ws.on('message', (data, isBinary) => {
+    const player = players.get(playerId);
+    if (!player) return;
+
+    // Ultra-fast zero-JSON binary hot path for 60 Hz client kinematic state updates + INSTANT LAN relay!
+    if (isBinary) {
+      if (phase !== 'racing' && phase !== 'finished') return;
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.from(data as ArrayBuffer);
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      if (decodeClientStateBinary(view, incomingStateScratch)) {
+        const s = incomingStateScratch;
+        player.x = s.x;
+        player.y = s.y;
+        player.z = s.z;
+        player.yaw = s.yaw;
+        player.vx = s.vx;
+        player.vz = s.vz;
+        player.omega = s.omega;
+        player.speed = s.speed;
+        player.steerAngle = s.steerAngle;
+        player.slope = s.slope;
+        player.bank = s.bank;
+        player.nitroAmount = s.nitroAmount;
+        player.isBraking = (s.flags & CAR_FLAG_BRAKING) !== 0;
+        player.isHarvesting = (s.flags & CAR_FLAG_HARVESTING) !== 0;
+        player.isNitro = (s.flags & CAR_FLAG_NITRO) !== 0;
+        player.isOffTrack = (s.flags & CAR_FLAG_OFFTRACK) !== 0;
+        player.isScrapingWall = (s.flags & CAR_FLAG_SCRAPING) !== 0;
+        player.finished = (s.flags & CAR_FLAG_FINISHED) !== 0;
+        player.lap = s.lap;
+        player.checkpoint = s.checkpoint;
+        player.totalProgress = s.totalProgress;
+        player.finishTimeMs = s.finishTimeMs < 0 ? null : s.finishTimeMs;
+        const seq = bumpPlayerSeq(playerId, s.sampleTimeMs);
+        relayHumanStateImmediate(player, seq, s.sampleTimeMs);
+      }
+      return;
+    }
+
     let msg: ClientToServerMessage;
     try {
       msg = JSON.parse(data.toString()) as ClientToServerMessage;
     } catch {
       return;
     }
-
-    const player = players.get(playerId);
-    if (!player) return;
 
     switch (msg.type) {
       case 'join':
@@ -744,6 +862,7 @@ wss.on('connection', (ws, req) => {
 
         players.set(botId, {
           id: botId,
+          netId: allocNetId(),
           name: botName,
           color: botColor,
           isHost: false,
@@ -857,7 +976,8 @@ wss.on('connection', (ws, req) => {
           player.checkpoint = s[16] as number;
           player.totalProgress = s[17] as number;
           player.finishTimeMs = (s[18] as number) < 0 ? null : (s[18] as number);
-          bumpPlayerSeq(playerId, sampleTime);
+          const seq = bumpPlayerSeq(playerId, sampleTime);
+          relayHumanStateImmediate(player, seq, sampleTime);
         } else if (Array.isArray(s) && s.length >= 18) {
           // Backwards-compatible fallback for previous 18-element compact format
           const flags = s[13] as number;
@@ -926,7 +1046,8 @@ wss.on('connection', (ws, req) => {
             const stunDur = Math.min(1.15, 0.55 + safeEv.intensity * 0.35);
             botAI.impactSlideTimer = Math.max(botAI.impactSlideTimer, stunDur);
           }
-          bumpPlayerSeq(target.id);
+          const botSeq = bumpPlayerSeq(target.id, botSimClockMs);
+          relayHumanStateImmediate(target, botSeq, botSimClockMs);
         } else {
           const targetWs = sockets.get(target.id);
           if (targetWs) {
@@ -996,30 +1117,37 @@ function runServerTick(): void {
       }
     }
 
-    const fallbackSampleMs = Math.round(perfNow);
-    const encodedPlayers: CompactWorldPlayer[] = [];
+    const fallbackSampleMs = perfNow;
+    const count = Math.min(MAX_BIN_PLAYERS, players.size);
+    writeSnapshotHeader(snapshotView, phase, countdownValue, count, elapsedMs, now);
+    let idx = 0;
     for (const p of players.values()) {
-      encodedPlayers.push(
-        encodeWorldPlayer(
-          p,
-          playerSeq.get(p.id) ?? 0,
-          playerSampleTimeMs.get(p.id) ?? fallbackSampleMs
-        )
-      );
+      if (idx >= count) break;
+      relayRecScratch.netId = p.netId ?? 0;
+      relayRecScratch.seq = playerSeq.get(p.id) ?? 0;
+      relayRecScratch.sampleTimeMs = playerSampleTimeMs.get(p.id) ?? fallbackSampleMs;
+      relayRecScratch.x = p.x;
+      relayRecScratch.y = p.y ?? 0;
+      relayRecScratch.z = p.z;
+      relayRecScratch.yaw = p.yaw;
+      relayRecScratch.vx = p.vx;
+      relayRecScratch.vz = p.vz;
+      relayRecScratch.omega = p.omega;
+      relayRecScratch.speed = p.speed;
+      relayRecScratch.steerAngle = p.steerAngle;
+      relayRecScratch.slope = p.slope ?? 0;
+      relayRecScratch.bank = p.bank ?? 0;
+      relayRecScratch.nitroAmount = p.nitroAmount;
+      relayRecScratch.flags = packCarFlags(p);
+      relayRecScratch.lap = p.lap;
+      relayRecScratch.rank = p.rank;
+      relayRecScratch.finishTimeMs = p.finishTimeMs === null ? -1 : Math.round(p.finishTimeMs);
+      writeSnapshotRecord(snapshotView, idx, relayRecScratch);
+      idx++;
     }
 
-    broadcast(
-      {
-        type: 'world_snapshot',
-        t: now,
-        ph: phase,
-        cd: countdownValue,
-        el: elapsedMs,
-        p: encodedPlayers,
-      },
-      undefined,
-      true
-    );
+    const byteLen = SNAPSHOT_HEADER_BYTES + idx * SNAPSHOT_RECORD_BYTES;
+    broadcastBinary(snapshotBytes.subarray(0, byteLen), undefined, true);
   }
 
   nextTickTargetMs += TICK_MS;

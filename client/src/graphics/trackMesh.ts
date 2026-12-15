@@ -285,13 +285,10 @@ export class TrackSceneBuilder {
   public readonly group = new THREE.Group();
   private disposables: Array<{ dispose: () => void }> = [];
   private racingLineMesh: THREE.Mesh | null = null;
-  private racingLineColors: Float32Array | null = null;
-  private racingLineAttr: THREE.BufferAttribute | null = null;
-  private activeTrack: TrackData | null = null;
+  private racingLineMat: THREE.ShaderMaterial | null = null;
 
   public build(track: TrackData, theme: ThemePalette): void {
     this.clear();
-    this.activeTrack = track;
 
     const env = track.environment;
     const b = track.bounds;
@@ -1184,23 +1181,62 @@ export class TrackSceneBuilder {
       0.056,
       0.14
     );
-    const vertCount = (track.samples.length + 1) * 2;
-    const colors = new Float32Array(vertCount * 3);
-    for (let i = 0; i < vertCount; i++) {
-      colors[i * 3] = 0.0;
-      colors[i * 3 + 1] = 0.92;
-      colors[i * 3 + 2] = 0.45;
+    const brakeSpeeds = track.brakeSpeeds;
+    const count = brakeSpeeds.length;
+    const brakeLimits = new Float32Array((count + 1) * 2);
+    for (let i = 0; i <= count; i++) {
+      const lim = brakeSpeeds[i % count];
+      brakeLimits[i * 2] = lim;
+      brakeLimits[i * 2 + 1] = lim;
     }
-    const colorAttr = new THREE.BufferAttribute(colors, 3);
-    colorAttr.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute('color', colorAttr);
+    geo.setAttribute('aBrakeSpeed', new THREE.BufferAttribute(brakeLimits, 1));
 
     const tex = this.createRacingLineTexture();
-    const mat = new THREE.MeshBasicMaterial({
-      map: tex,
-      vertexColors: true,
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: tex },
+        uCarSpeed: { value: 12.0 },
+        uOpacity: { value: 0.88 },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aBrakeSpeed;
+        uniform float uCarSpeed;
+        varying vec2 vUv;
+        varying vec3 vColor;
+
+        void main() {
+          vUv = uv;
+          float excess = uCarSpeed - aBrakeSpeed;
+          vec3 col;
+          if (excess <= -7.0) {
+            col = vec3(0.04, 0.92, 0.42);
+          } else if (excess < 0.0) {
+            float t = (excess + 7.0) / 7.0;
+            col = vec3(0.04 + 0.96 * t, 0.92 - 0.04 * t, 0.42 * (1.0 - t));
+          } else if (excess < 8.0) {
+            float t = excess / 8.0;
+            col = vec3(1.0, 0.88 * (1.0 - t) + 0.08 * t, 0.14 * t);
+          } else {
+            col = vec3(1.0, 0.07, 0.16);
+          }
+          vColor = col;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uMap;
+        uniform float uOpacity;
+        varying vec2 vUv;
+        varying vec3 vColor;
+
+        void main() {
+          vec4 texel = texture2D(uMap, vUv);
+          float alpha = texel.a * uOpacity;
+          if (alpha < 0.02) discard;
+          gl_FragColor = vec4(texel.rgb * vColor, alpha);
+        }
+      `,
       transparent: true,
-      opacity: 0.88,
       depthWrite: false,
     });
 
@@ -1209,61 +1245,15 @@ export class TrackSceneBuilder {
     this.group.add(mesh);
 
     this.racingLineMesh = mesh;
-    this.racingLineColors = colors;
-    this.racingLineAttr = colorAttr;
+    this.racingLineMat = mat;
     this.disposables.push(geo, tex, mat);
   }
 
   public updateRacingLine(carSpeedMs: number, visible: boolean): void {
-    if (!this.racingLineMesh || !this.racingLineColors || !this.racingLineAttr || !this.activeTrack) {
-      return;
-    }
+    if (!this.racingLineMesh || !this.racingLineMat) return;
     this.racingLineMesh.visible = visible;
     if (!visible) return;
-
-    const brakeSpeeds = this.activeTrack.brakeSpeeds;
-    const count = brakeSpeeds.length;
-    const colors = this.racingLineColors;
-    const vNow = Math.max(12, Math.abs(carSpeedMs));
-
-    for (let i = 0; i <= count; i++) {
-      const vLimit = brakeSpeeds[i % count];
-      const excess = vNow - vLimit;
-
-      let r: number;
-      let g: number;
-      let b: number;
-
-      if (excess <= -7) {
-        r = 0.04;
-        g = 0.92;
-        b = 0.42;
-      } else if (excess < 0) {
-        const t = (excess + 7) / 7;
-        r = 0.04 + 0.96 * t;
-        g = 0.92 - 0.04 * t;
-        b = 0.42 * (1 - t);
-      } else if (excess < 8) {
-        const t = excess / 8;
-        r = 1.0;
-        g = 0.88 * (1 - t) + 0.08 * t;
-        b = 0.14 * t;
-      } else {
-        r = 1.0;
-        g = 0.07;
-        b = 0.16;
-      }
-
-      const base = i * 6;
-      colors[base] = r;
-      colors[base + 1] = g;
-      colors[base + 2] = b;
-      colors[base + 3] = r;
-      colors[base + 4] = g;
-      colors[base + 5] = b;
-    }
-
-    this.racingLineAttr.needsUpdate = true;
+    this.racingLineMat.uniforms.uCarSpeed.value = Math.max(12, Math.abs(carSpeedMs));
   }
 
   private createTunnelPortalTexture(label: string, accentBg: string, textColor: string): THREE.CanvasTexture {
@@ -1609,7 +1599,6 @@ export class TrackSceneBuilder {
     }
     this.disposables = [];
     this.racingLineMesh = null;
-    this.racingLineColors = null;
-    this.racingLineAttr = null;
+    this.racingLineMat = null;
   }
 }

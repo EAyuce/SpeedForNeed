@@ -1,6 +1,8 @@
 import {
   CAR_COLORS,
   NET_CLIENT_SEND_HZ,
+  type CarKinematics,
+  type ClientStatePayload,
   type PlayerState,
   type RaceConfig,
   type RacePhase,
@@ -45,6 +47,7 @@ const raceHud = document.getElementById('race-hud')!;
 const hudRank = document.getElementById('hud-rank')!;
 const hudLap = document.getElementById('hud-lap')!;
 const hudTime = document.getElementById('hud-time')!;
+const hudNet = document.getElementById('hud-net')!;
 const hudLeaderboard = document.getElementById('hud-leaderboard')!;
 const hudToast = document.getElementById('hud-toast')!;
 const hudGear = document.getElementById('hud-gear')!;
@@ -131,6 +134,7 @@ window.addEventListener('keydown', (e) => {
     toggleMute();
   } else if (e.code === 'KeyR' && phase === 'racing' && !physics.finished) {
     physics.recoverToTrack(getTrackData(config.trackId, config.theme));
+    snapRenderStateToPhysics();
     showToast('Piste Geri Döndürüldü');
   } else if (physics.finished && phase !== 'lobby') {
     if (e.code === 'KeyQ' || e.code === 'ArrowLeft' || e.code === 'KeyA') {
@@ -333,6 +337,8 @@ function applyPhaseTransition(
       const track = getTrackData(config.trackId, config.theme);
       const slot = track.startingGrid[(me?.gridIndex ?? 0) % track.startingGrid.length];
       physics.resetToGrid(slot.x, slot.z, slot.yaw, slot.y, slot.slope, slot.bank);
+      snapRenderStateToPhysics();
+      accumulator = 0;
     }
     if (countdownValue !== undefined) {
       updateCountdownBanner(countdownValue);
@@ -346,6 +352,8 @@ function applyPhaseTransition(
       const track = getTrackData(config.trackId, config.theme);
       const slot = track.startingGrid[(me?.gridIndex ?? 0) % track.startingGrid.length];
       physics.resetToGrid(slot.x, slot.z, slot.yaw, slot.y, slot.slope, slot.bank);
+      snapRenderStateToPhysics();
+      accumulator = 0;
       showToast('Devam eden yarışa katıldın!');
     } else if (prevPhase === 'countdown') {
       countdownText.textContent = 'BAŞLA!';
@@ -663,22 +671,96 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
   }
 }
 
-// --- Main Fixed-Timestep Simulation + Render Loop ---
+// --- Main Fixed-Timestep Simulation + Alpha-Interpolated Render Loop ---
 const FIXED_DT = 1 / 60;
+const FIXED_DT_MS = FIXED_DT * 1000;
 const PHYSICS_STEPS_PER_SEND = Math.max(1, Math.round(60 / NET_CLIENT_SEND_HZ));
 let accumulator = 0;
 let lastFrameTime = performance.now();
 let physicsStepCount = 0;
+let simTimeMs = performance.now();
+let fpsSmooth = 60;
+let netHudAccum = 0;
 const lastImpulseSentAt = new Map<string, number>();
 const lastLocalCarHitAt = new Map<string, number>();
 const activeIds = new Set<string>();
 
+// Pre-allocated kinematic state snapshots for 0-GC physics-to-render interpolation (buttery 60-240 Hz!)
+const prevPhysicsState: CarKinematics = { ...physics.state };
+const renderLocalState: CarKinematics = { ...physics.state };
+const lobbyPreviewState: CarKinematics = { ...physics.state };
+const sendPayloadScratch: ClientStatePayload = {
+  ...physics.state,
+  lap: 1,
+  checkpoint: 0,
+  totalProgress: 0,
+  finished: false,
+  finishTimeMs: null,
+};
+
+function copyKinematics(dst: CarKinematics, src: CarKinematics): void {
+  dst.x = src.x;
+  dst.y = src.y;
+  dst.z = src.z;
+  dst.yaw = src.yaw;
+  dst.slope = src.slope;
+  dst.bank = src.bank;
+  dst.vx = src.vx;
+  dst.vz = src.vz;
+  dst.omega = src.omega;
+  dst.speed = src.speed;
+  dst.steerAngle = src.steerAngle;
+  dst.wheelSpin = src.wheelSpin;
+  dst.isBraking = src.isBraking;
+  dst.isHarvesting = src.isHarvesting;
+  dst.isUndersteering = src.isUndersteering;
+  dst.isAquaplaning = src.isAquaplaning;
+  dst.isOffTrack = src.isOffTrack;
+  dst.isScrapingWall = src.isScrapingWall;
+  dst.isDrifting = src.isDrifting;
+  dst.isNitro = src.isNitro;
+  dst.nitroAmount = src.nitroAmount;
+  dst.longG = src.longG;
+  dst.latG = src.latG;
+}
+
+function snapRenderStateToPhysics(): void {
+  copyKinematics(prevPhysicsState, physics.state);
+  copyKinematics(renderLocalState, physics.state);
+}
+
+function lerpAngleShort(a: number, b: number, t: number): number {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
+function interpolateLocalRenderState(alpha: number): void {
+  const a = prevPhysicsState;
+  const b = physics.state;
+  copyKinematics(renderLocalState, b);
+  renderLocalState.x = a.x + (b.x - a.x) * alpha;
+  renderLocalState.y = a.y + (b.y - a.y) * alpha;
+  renderLocalState.z = a.z + (b.z - a.z) * alpha;
+  renderLocalState.yaw = lerpAngleShort(a.yaw, b.yaw, alpha);
+  renderLocalState.slope = a.slope + (b.slope - a.slope) * alpha;
+  renderLocalState.bank = a.bank + (b.bank - a.bank) * alpha;
+  renderLocalState.speed = a.speed + (b.speed - a.speed) * alpha;
+  renderLocalState.steerAngle = a.steerAngle + (b.steerAngle - a.steerAngle) * alpha;
+  renderLocalState.wheelSpin = a.wheelSpin + (b.wheelSpin - a.wheelSpin) * alpha;
+}
+
 function gameLoop(nowMs: number): void {
   requestAnimationFrame(gameLoop);
 
-  const rawDt = Math.min(0.05, (nowMs - lastFrameTime) / 1000);
+  const frameElapsedMs = Math.max(0.5, nowMs - lastFrameTime);
+  const rawDt = Math.min(0.05, frameElapsedMs / 1000);
   lastFrameTime = nowMs;
   const timeSec = nowMs / 1000;
+
+  const instFps = 1000 / frameElapsedMs;
+  fpsSmooth += (instFps - fpsSmooth) * 0.1;
 
   // Interpolate remote LAN cars & server bots smoothly every display frame
   const remoteCars = lan.interpolateRemotes(rawDt);
@@ -690,15 +772,18 @@ function gameLoop(nowMs: number): void {
   const activeTheme = THEMES[config.theme] ?? THEMES.night;
   const activeTrack = getTrackData(config.trackId, config.theme);
 
-  // Fixed-timestep physics update (60 Hz)
+  // Fixed-timestep physics update (60 Hz) with zero-stutter render alpha interpolation
   if (phase === 'countdown' || phase === 'racing' || phase === 'finished') {
     if (phase === 'racing') {
       raceElapsedMs += rawDt * 1000;
     }
     accumulator += rawDt;
     const input = readControls();
+    let shouldSendState = false;
 
     while (accumulator >= FIXED_DT) {
+      copyKinematics(prevPhysicsState, physics.state);
+
       const ev = physics.step(
         FIXED_DT,
         input,
@@ -731,7 +816,7 @@ function gameLoop(nowMs: number): void {
         lastLocalCarHitAt.set(imp.targetId, nowMs);
         lan.applyPredictiveHit(imp);
         const lastSent = lastImpulseSentAt.get(imp.targetId) ?? 0;
-        if (nowMs - lastSent > 75) {
+        if (nowMs - lastSent > 65) {
           lastImpulseSentAt.set(imp.targetId, nowMs);
           lan.send({ type: 'car_impulse', event: imp });
         }
@@ -752,26 +837,38 @@ function gameLoop(nowMs: number): void {
 
       accumulator -= FIXED_DT;
       physicsStepCount++;
+      simTimeMs += FIXED_DT_MS;
 
-      // Send state_update locked to every 2nd 60 Hz physics step (exact 33.33ms, zero monitor-Hz beat!)
-      // Stamp with monotonic wall-clock performance.now() so low-FPS tabs never drift behind real time!
       if (physicsStepCount % PHYSICS_STEPS_PER_SEND === 0) {
-        lan.sendState(
-          {
-            ...physics.state,
-            lap: physics.lap,
-            checkpoint: physics.checkpoint,
-            totalProgress: physics.totalProgress,
-            finished: physics.finished,
-            finishTimeMs: physics.finishTimeMs,
-          },
-          performance.now()
-        );
+        shouldSendState = true;
       }
     }
 
+    // Keep monotonic simulation clock gently locked to wall clock (survives tab backgrounding)
+    const clockDrift = performance.now() - simTimeMs;
+    if (Math.abs(clockDrift) > 250) {
+      simTimeMs = performance.now();
+    } else {
+      simTimeMs += clockDrift * 0.02;
+    }
+
+    // Transmit ONE clean 72-byte binary packet per frame with exact latest physics state & uniform simTimeMs
+    if (shouldSendState) {
+      copyKinematics(sendPayloadScratch, physics.state);
+      sendPayloadScratch.lap = physics.lap;
+      sendPayloadScratch.checkpoint = physics.checkpoint;
+      sendPayloadScratch.totalProgress = physics.totalProgress;
+      sendPayloadScratch.finished = physics.finished;
+      sendPayloadScratch.finishTimeMs = physics.finishTimeMs;
+      lan.sendState(sendPayloadScratch, simTimeMs);
+    }
+
+    // Compute exact sub-frame interpolated local car pose for buttery-smooth 60-240 Hz rendering!
+    const alpha = Math.max(0, Math.min(1, accumulator / FIXED_DT));
+    interpolateLocalRenderState(alpha);
+
     // Emit electric ERS boost plasma trail, wet-track rooster-tail water spray, & off-track gravel dust!
-    const s = physics.state;
+    const s = renderLocalState;
     const fwdX = Math.sin(s.yaw);
     const fwdZ = Math.cos(s.yaw);
     const absSpd = Math.abs(s.speed);
@@ -825,27 +922,40 @@ function gameLoop(nowMs: number): void {
       hudAccum = 0;
       updateRaceHud(remoteCars, spectated);
     }
+
+    // Update FPS / LAN Ping pill every 350ms
+    netHudAccum += rawDt;
+    if (netHudAccum >= 0.35) {
+      netHudAccum = 0;
+      const pingMs = Math.max(1, Math.round(lan.rttMs));
+      const fpsVal = Math.round(fpsSmooth);
+      hudNet.textContent = `${fpsVal} FPS · ${pingMs}ms`;
+      hudNet.classList.toggle('warn', pingMs >= 20 && pingMs < 55);
+      hudNet.classList.toggle('bad', pingMs >= 55 || fpsVal < 35);
+    }
   } else {
     sound.updateEngine(0, false, false);
     sound.updateRainAmbience(activeTheme.rainIntensity * 0.4, false);
   }
 
-  // Sync 3D Car Meshes (Local + Remotes)
+  // Sync 3D Car Meshes (Local + Remotes) with zero-allocation states
   activeIds.clear();
   if (myId) {
     activeIds.add(myId);
-    const localState =
-      phase === 'lobby'
-        ? {
-            ...physics.state,
-            x: activeTrack.startingGrid[0].x,
-            y: activeTrack.startingGrid[0].y,
-            z: activeTrack.startingGrid[0].z,
-            yaw: activeTrack.startingGrid[0].yaw,
-            slope: activeTrack.startingGrid[0].slope,
-            bank: activeTrack.startingGrid[0].bank,
-          }
-        : physics.state;
+    let localState: CarKinematics;
+    if (phase === 'lobby') {
+      const grid0 = activeTrack.startingGrid[0];
+      copyKinematics(lobbyPreviewState, physics.state);
+      lobbyPreviewState.x = grid0.x;
+      lobbyPreviewState.y = grid0.y;
+      lobbyPreviewState.z = grid0.z;
+      lobbyPreviewState.yaw = grid0.yaw;
+      lobbyPreviewState.slope = grid0.slope;
+      lobbyPreviewState.bank = grid0.bank;
+      localState = lobbyPreviewState;
+    } else {
+      localState = renderLocalState;
+    }
     renderer.syncCar(
       myId,
       myName,
@@ -887,7 +997,7 @@ function gameLoop(nowMs: number): void {
   const cameraTarget =
     phase === 'lobby'
       ? null
-      : (spectatedForCam ?? physics.state);
+      : (spectatedForCam ?? renderLocalState);
   const cameraTargetId =
     phase === 'lobby'
       ? null

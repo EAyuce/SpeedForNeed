@@ -8,20 +8,18 @@ import { TrackSceneBuilder } from './trackMesh';
 import { CarVisual } from './carMesh';
 import { ParticleSystem } from './particles';
 
-export type CameraMode = 'chase' | 'cockpit' | 'hood' | 'overhead';
+export type CameraMode = 'chase' | 'cockpit' | 'hood';
 
 export const CAMERA_MODE_LABELS: Record<CameraMode, string> = {
   chase: 'Takip Kamerası',
   cockpit: 'Araç İçi Kamera',
   hood: 'Kaput Kamerası',
-  overhead: 'Kuşbakışı',
 };
 
 export const CAMERA_MODE_SHORT_LABELS: Record<CameraMode, string> = {
   chase: 'Takip',
   cockpit: 'Araç İçi',
   hood: 'Kaput',
-  overhead: 'Kuşbakışı',
 };
 
 export class GameRenderer {
@@ -61,6 +59,9 @@ export class GameRenderer {
   private readonly cockpitEye = new THREE.Vector3();
   private readonly cockpitLook = new THREE.Vector3();
   private readonly cockpitUp = new THREE.Vector3(0, 1, 0);
+  private readonly cockpitRight = new THREE.Vector3();
+  private cockpitSwayX = 0;
+  private cockpitApexYaw = 0;
 
   constructor(canvas: HTMLCanvasElement, initialTheme: ThemeId, initialTrack: TrackId) {
     this.currentTheme = THEMES[initialTheme] ?? THEMES.night;
@@ -75,6 +76,8 @@ export class GameRenderer {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Update shadow map strictly ONCE per frame on the main pass (never during minimap pass!)
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
 
@@ -85,8 +88,8 @@ export class GameRenderer {
       this.currentTheme.fogFar
     );
 
-    // Main Perspective Camera (sees Layer 0 — close near plane for cockpit & extended far plane for 1.5km F1 straights!)
-    this.camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.15, 2600);
+    // Main Perspective Camera (sees Layer 0 — tight 0.08m near plane for zero cockpit clipping & 3200m far plane for 3D clouds!)
+    this.camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.08, 3200);
     this.camera.layers.set(0);
 
     // Secondary Orthographic Mini-Map Camera (sees Layer 1 — crisp GPU mini-map!)
@@ -138,7 +141,9 @@ export class GameRenderer {
       this.rainOffsets[i * 3 + 2] = (Math.random() - 0.5) * 90;
     }
     const rainGeo = new THREE.BufferGeometry();
-    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    const rainAttr = new THREE.BufferAttribute(this.rainPositions, 3);
+    rainAttr.setUsage(THREE.DynamicDrawUsage);
+    rainGeo.setAttribute('position', rainAttr);
     this.rainMat = new THREE.LineBasicMaterial({
       color: 0xcce8ff,
       transparent: true,
@@ -245,9 +250,10 @@ export class GameRenderer {
     this.minimapBackdrop.layers.set(1);
     this.scene.add(this.minimapBackdrop);
 
-    // Sync car headlight, underglow & minimap dot scale with active track/theme
+    // Sync car headlight, underglow, rain wipers & minimap dot scale with active track/theme
     for (const car of this.cars.values()) {
       car.setLightingState(this.currentTheme.headlightsOn, this.currentTheme.underglowOn);
+      car.setWeatherState(this.currentTheme.isRainy);
       car.setMinimapDotScale(this.minimapDotScale, maxElev);
     }
   }
@@ -265,6 +271,7 @@ export class GameRenderer {
     if (!visual) {
       visual = new CarVisual(name, color, isLocal);
       visual.setLightingState(this.currentTheme.headlightsOn, this.currentTheme.underglowOn);
+      visual.setWeatherState(this.currentTheme.isRainy);
       visual.setMinimapDotScale(this.minimapDotScale, this.currentTrack.maxElevation);
       this.scene.add(visual.root);
       this.cars.set(id, visual);
@@ -288,7 +295,7 @@ export class GameRenderer {
   }
 
   public cycleCameraMode(): CameraMode {
-    const order: CameraMode[] = ['chase', 'cockpit', 'hood', 'overhead'];
+    const order: CameraMode[] = ['chase', 'cockpit', 'hood'];
     this.cameraMode = order[(order.indexOf(this.cameraMode) + 1) % order.length];
     return this.cameraMode;
   }
@@ -381,7 +388,8 @@ export class GameRenderer {
     const w = window.innerWidth;
     const h = window.innerHeight;
 
-    // 1. Primary Full-Screen Perspective Viewport
+    // 1. Primary Full-Screen Perspective Viewport (Single shadow-map refresh per frame)
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.setScissorTest(false);
     this.renderer.setViewport(0, 0, w, h);
     this.renderer.render(this.scene, this.camera);
@@ -468,22 +476,34 @@ export class GameRenderer {
     // Dynamic FOV boost with F1 speed (0..355 km/h) & ERS deploy
     const speedRatio = Math.min(1, Math.abs(car.speed) / 96);
     const targetFov =
-      this.cameraMode === 'overhead'
-        ? 54
-        : this.cameraMode === 'cockpit'
-          ? 68 + speedRatio * 10 + (car.isNitro ? 4 : 0)
-          : 62 + speedRatio * 15 + (car.isNitro ? 5 : 0);
-    this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 6);
-    this.camera.updateProjectionMatrix();
+      this.cameraMode === 'cockpit'
+        ? 66 + speedRatio * 9 + (car.isNitro ? 4 : 0)
+        : 62 + speedRatio * 15 + (car.isNitro ? 5 : 0);
+    if (Math.abs(targetFov - this.camera.fov) > 0.02) {
+      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 6);
+      this.camera.updateProjectionMatrix();
+    }
 
     let shakeScale = 1.0;
 
     if (this.cameraMode === 'cockpit' && cockpitVisual) {
       cockpitVisual.getCockpitCameraPose(this.cockpitEye, this.cockpitLook, this.cockpitUp);
+
+      // Subtle G-force driver head sway & corner apex look-ahead for visceral cockpit feel
+      const targetSway = Math.max(-0.045, Math.min(0.045, -car.latG * 0.014));
+      const targetApex = car.steerAngle * (1.2 + speedRatio * 1.4);
+      const headLerp = 1 - Math.exp(-dt * 9);
+      this.cockpitSwayX += (targetSway - this.cockpitSwayX) * headLerp;
+      this.cockpitApexYaw += (targetApex - this.cockpitApexYaw) * headLerp;
+
+      this.cockpitRight.set(-fwdZ, 0, fwdX);
+      this.cockpitEye.addScaledVector(this.cockpitRight, this.cockpitSwayX);
+      this.cockpitLook.addScaledVector(this.cockpitRight, -this.cockpitApexYaw);
+
       this.smoothCamPos.copy(this.cockpitEye);
       this.smoothCamLook.copy(this.cockpitLook);
       this.camera.up.copy(this.cockpitUp);
-      shakeScale = 0.25;
+      shakeScale = 0.22;
     } else if (this.cameraMode === 'hood') {
       this.camera.up.set(0, 1, 0);
       const hoodZ = 0.92 * CAR_SCALE;
@@ -500,13 +520,6 @@ export class GameRenderer {
       );
       this.smoothCamPos.copy(this.desiredCamPos);
       this.smoothCamLook.copy(this.desiredCamLook);
-    } else if (this.cameraMode === 'overhead') {
-      this.camera.up.set(0, 1, 0);
-      this.desiredCamPos.set(car.x - fwdX * 14, carY + 34, car.z - fwdZ * 14);
-      this.desiredCamLook.set(car.x + fwdX * 10, carY, car.z + fwdZ * 10);
-      const t = 1 - Math.exp(-dt * 8);
-      this.smoothCamPos.lerp(this.desiredCamPos, t);
-      this.smoothCamLook.lerp(this.desiredCamLook, t);
     } else {
       // Dynamic Chase Camera (follows 3D elevation & slope, stays cleanly below 7.6m tunnel roof!)
       this.camera.up.set(0, 1, 0);
