@@ -14,6 +14,9 @@ export type RacePhase = 'lobby' | 'countdown' | 'racing' | 'finished';
 /** Wire protocol version — mismatched cached browsers auto-reload cleanly */
 export const PROTOCOL_VERSION = 4;
 
+/** Maximum active racers on track; additional players join as spectators */
+export const MAX_RACERS = 8;
+
 /** Client state send rate (Hz) synced to 60 Hz physics for ultra-low-latency LAN racing */
 export const NET_CLIENT_SEND_HZ = 60;
 /** Server simulation & binary snapshot tick rate (Hz) */
@@ -135,6 +138,7 @@ export interface PlayerState extends CarKinematics {
   color: string;
   isHost: boolean;
   isBot: boolean;
+  isSpectator: boolean;
   ready: boolean;
   gridIndex: number;
   lap: number;

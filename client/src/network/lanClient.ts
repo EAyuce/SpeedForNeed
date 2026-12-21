@@ -39,6 +39,7 @@ interface PlayerStaticMeta {
   color: string;
   isHost: boolean;
   isBot: boolean;
+  isSpectator: boolean;
   ready: boolean;
   gridIndex: number;
 }
@@ -403,6 +404,7 @@ export class LanClient {
         color: meta?.color ?? '#00a8ff',
         isHost: meta?.isHost ?? false,
         isBot: meta?.isBot ?? false,
+        isSpectator: meta?.isSpectator ?? false,
         ready: meta?.ready ?? true,
         gridIndex: meta?.gridIndex ?? 0,
         x: rec.x,
@@ -660,6 +662,7 @@ export class LanClient {
         color: p.color,
         isHost: p.isHost,
         isBot: p.isBot,
+        isSpectator: Boolean(p.isSpectator),
         ready: p.ready,
         gridIndex: p.gridIndex,
       });
@@ -707,7 +710,7 @@ export class LanClient {
     this.seenScratch.clear();
     const forceSnap = phase === 'lobby' || phase === 'countdown';
     for (const p of players) {
-      if (p.id === this.playerId) continue;
+      if (p.id === this.playerId || p.isSpectator) continue;
       this.seenScratch.add(p.id);
       const existing = this.remoteCars.get(p.id);
       const sample = this.createSampleFromPlayer(p, now, now, existing ? existing.lastSeq : 0);

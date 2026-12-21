@@ -482,6 +482,11 @@ input[type='text']:focus {
   color: #d7a6ff;
 }
 
+.player-tag.spectator {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+}
+
 .player-ready {
   font-size: 12px;
   font-weight: 700;

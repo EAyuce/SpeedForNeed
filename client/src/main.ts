@@ -87,6 +87,8 @@ let lastCountdownShown = -1;
 let collisionFlashTimer = 0;
 let toastTimer: number | null = null;
 let spectateTargetId: string | null = null;
+let localIsSpectator = false;
+let localIsHost = false;
 let manualResultsOpen = false;
 let hudAccum = 0;
 let lastLeaderboardKey = '';
@@ -132,11 +134,11 @@ window.addEventListener('keydown', (e) => {
     showToast(on ? 'SAT / OBB Çarpışma Kutuları Açık' : 'SAT / OBB Çarpışma Kutuları Kapalı');
   } else if (e.code === 'KeyM') {
     toggleMute();
-  } else if (e.code === 'KeyR' && phase === 'racing' && !physics.finished) {
+  } else if (e.code === 'KeyR' && phase === 'racing' && !localIsSpectator && !physics.finished) {
     physics.recoverToTrack(getTrackData(config.trackId, config.theme));
     snapRenderStateToPhysics();
     showToast('Piste Geri Döndürüldü');
-  } else if (physics.finished && phase !== 'lobby') {
+  } else if ((localIsSpectator || physics.finished) && phase !== 'lobby') {
     if (e.code === 'KeyQ' || e.code === 'ArrowLeft' || e.code === 'KeyA') {
       cycleSpectateTarget(-1);
     } else if (e.code === 'KeyE' || e.code === 'ArrowRight' || e.code === 'KeyD' || e.code === 'Space') {
@@ -216,7 +218,7 @@ function cycleSpectateTarget(dir: 1 | -1): void {
 }
 
 function resolveSpectatedCar(remoteCars: PlayerState[]): PlayerState | null {
-  if (!physics.finished || phase === 'lobby') {
+  if ((!localIsSpectator && !physics.finished) || phase === 'lobby') {
     spectateTargetId = null;
     return null;
   }
@@ -233,9 +235,16 @@ function resolveSpectatedCar(remoteCars: PlayerState[]): PlayerState | null {
   return target;
 }
 
+function syncLocalFlags(players: PlayerState[]): void {
+  const me = players.find((p) => p.id === myId);
+  if (me) {
+    localIsHost = Boolean(me.isHost);
+    localIsSpectator = Boolean(me.isSpectator);
+  }
+}
+
 function isLocalHost(): boolean {
-  const me = latestPlayers.find((p) => p.id === myId);
-  return Boolean(me?.isHost);
+  return localIsHost;
 }
 
 // --- LAN Client Setup ---
@@ -249,17 +258,26 @@ const lan = new LanClient({
     myId = playerId;
     lanUrls = urls;
     latestPlayers = players;
+    syncLocalFlags(players);
     applyServerConfig(srvConfig);
     applyPhaseTransition(srvPhase, players);
     lan.send({ type: 'join', name: myName, color: myColor });
     renderLanUrls();
     renderLobbyState();
+    if (localIsSpectator) {
+      showToast('Oda dolu (8/8) — İzleyici olarak katıldın!', 3400);
+    }
   },
   onLobbyUpdate: (srvConfig, srvPhase, players, countdownValue) => {
+    const wasSpectator = localIsSpectator;
     latestPlayers = players;
+    syncLocalFlags(players);
     applyServerConfig(srvConfig);
     applyPhaseTransition(srvPhase, players, countdownValue);
     renderLobbyState();
+    if (wasSpectator && !localIsSpectator && srvPhase === 'lobby') {
+      showToast('Boş yer açıldı — Yarışçı olarak alındın!', 2800);
+    }
   },
   onWorldSnapshot: (srvPhase, countdownValue, elapsedMs, players) => {
     latestPlayers = players;
@@ -332,7 +350,7 @@ function applyPhaseTransition(
     manualResultsOpen = false;
     lastLeaderboardKey = '';
 
-    if (prevPhase === 'lobby') {
+    if (prevPhase === 'lobby' && !localIsSpectator) {
       const me = players.find((p) => p.id === myId);
       const track = getTrackData(config.trackId, config.theme);
       const slot = track.startingGrid[(me?.gridIndex ?? 0) % track.startingGrid.length];
@@ -348,13 +366,17 @@ function applyPhaseTransition(
     finishOverlay.classList.add('hidden');
     raceHud.classList.remove('hidden');
     if (prevPhase === 'lobby') {
-      const me = players.find((p) => p.id === myId);
-      const track = getTrackData(config.trackId, config.theme);
-      const slot = track.startingGrid[(me?.gridIndex ?? 0) % track.startingGrid.length];
-      physics.resetToGrid(slot.x, slot.z, slot.yaw, slot.y, slot.slope, slot.bank);
-      snapRenderStateToPhysics();
-      accumulator = 0;
-      showToast('Devam eden yarışa katıldın!');
+      if (localIsSpectator) {
+        showToast('İzleyici Modu — Q / E ile yarışçı değiştirebilirsin', 3200);
+      } else {
+        const me = players.find((p) => p.id === myId);
+        const track = getTrackData(config.trackId, config.theme);
+        const slot = track.startingGrid[(me?.gridIndex ?? 0) % track.startingGrid.length];
+        physics.resetToGrid(slot.x, slot.z, slot.yaw, slot.y, slot.slope, slot.bank);
+        snapRenderStateToPhysics();
+        accumulator = 0;
+        showToast('Devam eden yarışa katıldın!');
+      }
     } else if (prevPhase === 'countdown') {
       countdownText.textContent = 'BAŞLA!';
       countdownBanner.classList.remove('hidden');
@@ -540,7 +562,10 @@ function renderLobbyState(): void {
     btn.disabled = !host;
   });
 
-  playerCountEl.textContent = String(latestPlayers.length);
+  const racers = latestPlayers.filter((p) => !p.isSpectator);
+  const spectators = latestPlayers.filter((p) => p.isSpectator);
+  playerCountEl.textContent =
+    spectators.length > 0 ? `${racers.length} (+${spectators.length} İzleyici)` : String(racers.length);
   playerListEl.innerHTML = '';
   for (const p of latestPlayers) {
     const li = document.createElement('li');
@@ -548,16 +573,26 @@ function renderLobbyState(): void {
     const tags = [
       p.isHost ? '<span class="player-tag host">HOST</span>' : '',
       p.isBot ? '<span class="player-tag bot">AI BOT</span>' : '',
+      p.isSpectator ? '<span class="player-tag spectator">İZLEYİCİ</span>' : '',
       p.id === myId ? '<span class="player-tag">SEN</span>' : '',
     ].join('');
+    const statusLabel = p.isSpectator
+      ? '👁 İzleyici'
+      : p.isBot
+        ? 'Hazır'
+        : p.isHost
+          ? 'Host'
+          : p.ready
+            ? '✓ Hazır'
+            : 'Bekliyor';
     li.innerHTML = `
       <div class="player-left">
         <span class="player-color-dot" style="background:${p.color}"></span>
         <span>${p.name}</span>
         ${tags}
       </div>
-      <span class="player-ready ${p.ready || p.isHost ? 'yes' : ''}">
-        ${p.isBot ? 'Hazır' : p.isHost ? 'Host' : p.ready ? '✓ Hazır' : 'Bekliyor'}
+      <span class="player-ready ${!p.isSpectator && (p.ready || p.isHost) ? 'yes' : ''}">
+        ${statusLabel}
       </span>
     `;
     playerListEl.appendChild(li);
@@ -565,11 +600,11 @@ function renderLobbyState(): void {
 
   btnReady.classList.toggle('ready-on', myReady);
   btnReady.textContent = myReady ? '✓ Hazırsın' : 'Hazırım';
-  btnReady.classList.toggle('hidden', host);
+  btnReady.classList.toggle('hidden', host || localIsSpectator);
 }
 
 function renderFinishTable(players: PlayerState[]): void {
-  const sorted = [...players].sort((a, b) => a.rank - b.rank);
+  const sorted = players.filter((p) => !p.isSpectator).sort((a, b) => a.rank - b.rank);
   finishListEl.innerHTML = '';
   sorted.forEach((p, idx) => {
     const li = document.createElement('li');
@@ -624,7 +659,7 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
   const shownRank = spectated
     ? spectated.rank
     : (latestPlayers.find((p) => p.id === myId)?.rank ?? 1);
-  const totalRacers = Math.max(1, remoteCars.length + 1);
+  const totalRacers = Math.max(1, remoteCars.length + (localIsSpectator ? 0 : 1));
   const rankKey = `${shownRank}/${totalRacers}`;
   if (rankKey !== lastRankShown) {
     lastRankShown = rankKey;
@@ -632,7 +667,10 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
   }
 
   // Update Spectate bar visibility & target info
-  const showSpec = physics.finished && phase === 'racing' && spectated !== null;
+  const showSpec =
+    (localIsSpectator || physics.finished) &&
+    (phase === 'racing' || phase === 'countdown') &&
+    spectated !== null;
   spectateBar.classList.toggle('hidden', !showSpec);
   if (showSpec && spectated) {
     specTargetName.textContent = spectated.name + (spectated.isBot ? ' (BOT)' : '');
@@ -640,7 +678,7 @@ function updateRaceHud(remoteCars: PlayerState[], spectated: PlayerState | null)
   }
 
   // Only rebuild leaderboard DOM when rankings/laps/finished flags actually change!
-  const sorted = [...latestPlayers].sort((a, b) => a.rank - b.rank);
+  const sorted = latestPlayers.filter((p) => !p.isSpectator).sort((a, b) => a.rank - b.rank);
   const lbKey = sorted
     .map((p) => `${p.id}:${p.rank}:${p.lap}:${p.finished ? 1 : 0}:${spectated?.id === p.id ? 1 : 0}`)
     .join('|');
@@ -777,142 +815,145 @@ function gameLoop(nowMs: number): void {
     if (phase === 'racing') {
       raceElapsedMs += rawDt * 1000;
     }
-    accumulator += rawDt;
-    const input = readControls();
-    let shouldSendState = false;
 
-    while (accumulator >= FIXED_DT) {
-      copyKinematics(prevPhysicsState, physics.state);
+    if (!localIsSpectator) {
+      accumulator += rawDt;
+      const input = readControls();
+      let shouldSendState = false;
 
-      const ev = physics.step(
-        FIXED_DT,
-        input,
-        activeTrack,
-        remoteCars,
-        phase === 'racing',
-        config.totalLaps,
-        raceElapsedMs,
-        config.theme
-      );
+      while (accumulator >= FIXED_DT) {
+        copyKinematics(prevPhysicsState, physics.state);
 
-      if (ev.collidedWithCar || ev.collidedWithWall) {
-        collisionFlashTimer = 0.28;
-        if (ev.impactIntensity > 0.14) {
-          renderer.particles.emitSparks(ev.impactX, ev.impactZ, 26, ev.impactIntensity, ev.impactY);
-          renderer.triggerShake(ev.impactIntensity * 0.85);
-          sound.playCollision(ev.impactIntensity);
-          lan.send({
-            type: 'collision_impact',
-            event: { x: ev.impactX, z: ev.impactZ, intensity: ev.impactIntensity },
-          });
+        const ev = physics.step(
+          FIXED_DT,
+          input,
+          activeTrack,
+          remoteCars,
+          phase === 'racing',
+          config.totalLaps,
+          raceElapsedMs,
+          config.theme
+        );
+
+        if (ev.collidedWithCar || ev.collidedWithWall) {
+          collisionFlashTimer = 0.28;
+          if (ev.impactIntensity > 0.14) {
+            renderer.particles.emitSparks(ev.impactX, ev.impactZ, 26, ev.impactIntensity, ev.impactY);
+            renderer.triggerShake(ev.impactIntensity * 0.85);
+            sound.playCollision(ev.impactIntensity);
+            lan.send({
+              type: 'collision_impact',
+              event: { x: ev.impactX, z: ev.impactZ, intensity: ev.impactIntensity },
+            });
+          }
+        } else if (ev.scrapingWall && Math.abs(physics.state.speed) > 5) {
+          // Continuous barrier scraping sparks while grinding along guardrail
+          renderer.particles.emitSparks(ev.scrapeX, ev.scrapeZ, 3, 0.55, ev.scrapeY);
         }
-      } else if (ev.scrapingWall && Math.abs(physics.state.speed) > 5) {
-        // Continuous barrier scraping sparks while grinding along guardrail
-        renderer.particles.emitSparks(ev.scrapeX, ev.scrapeZ, 3, 0.55, ev.scrapeY);
-      }
 
-      // Immediately predict hit reaction locally (0ms) + send to server for bot/LAN player!
-      for (const imp of ev.outgoingImpulses) {
-        lastLocalCarHitAt.set(imp.targetId, nowMs);
-        lan.applyPredictiveHit(imp);
-        const lastSent = lastImpulseSentAt.get(imp.targetId) ?? 0;
-        if (nowMs - lastSent > 65) {
-          lastImpulseSentAt.set(imp.targetId, nowMs);
-          lan.send({ type: 'car_impulse', event: imp });
+        // Immediately predict hit reaction locally (0ms) + send to server for bot/LAN player!
+        for (const imp of ev.outgoingImpulses) {
+          lastLocalCarHitAt.set(imp.targetId, nowMs);
+          lan.applyPredictiveHit(imp);
+          const lastSent = lastImpulseSentAt.get(imp.targetId) ?? 0;
+          if (nowMs - lastSent > 65) {
+            lastImpulseSentAt.set(imp.targetId, nowMs);
+            lan.send({ type: 'car_impulse', event: imp });
+          }
+        }
+
+        if (ev.lapCompleted) {
+          showToast(`TUR ${physics.lap} / ${config.totalLaps}`);
+        }
+        if (ev.raceFinished) {
+          const hasActiveOthers = remoteCars.some((r) => !r.finished);
+          showToast(
+            hasActiveOthers
+              ? `YARIŞI BİTİRDİN! (${formatTime(physics.finishTimeMs ?? raceElapsedMs)}) — İzleme Modu (Q / E)`
+              : `YARIŞ BİTTİ! Süre: ${formatTime(physics.finishTimeMs ?? raceElapsedMs)}`,
+            3400
+          );
+        }
+
+        accumulator -= FIXED_DT;
+        physicsStepCount++;
+        simTimeMs += FIXED_DT_MS;
+
+        if (physicsStepCount % PHYSICS_STEPS_PER_SEND === 0) {
+          shouldSendState = true;
         }
       }
 
-      if (ev.lapCompleted) {
-        showToast(`TUR ${physics.lap} / ${config.totalLaps}`);
+      // Keep monotonic simulation clock gently locked to wall clock (survives tab backgrounding)
+      const clockDrift = performance.now() - simTimeMs;
+      if (Math.abs(clockDrift) > 250) {
+        simTimeMs = performance.now();
+      } else {
+        simTimeMs += clockDrift * 0.02;
       }
-      if (ev.raceFinished) {
-        const hasActiveOthers = remoteCars.some((r) => !r.finished);
-        showToast(
-          hasActiveOthers
-            ? `YARIŞI BİTİRDİN! (${formatTime(physics.finishTimeMs ?? raceElapsedMs)}) — İzleme Modu (Q / E)`
-            : `YARIŞ BİTTİ! Süre: ${formatTime(physics.finishTimeMs ?? raceElapsedMs)}`,
-          3400
+
+      // Transmit ONE clean 72-byte binary packet per frame with exact latest physics state & uniform simTimeMs
+      if (shouldSendState) {
+        copyKinematics(sendPayloadScratch, physics.state);
+        sendPayloadScratch.lap = physics.lap;
+        sendPayloadScratch.checkpoint = physics.checkpoint;
+        sendPayloadScratch.totalProgress = physics.totalProgress;
+        sendPayloadScratch.finished = physics.finished;
+        sendPayloadScratch.finishTimeMs = physics.finishTimeMs;
+        lan.sendState(sendPayloadScratch, simTimeMs);
+      }
+
+      // Compute exact sub-frame interpolated local car pose for buttery-smooth 60-240 Hz rendering!
+      const alpha = Math.max(0, Math.min(1, accumulator / FIXED_DT));
+      interpolateLocalRenderState(alpha);
+
+      // Emit electric ERS boost plasma trail, wet-track rooster-tail water spray, & off-track gravel dust!
+      const s = renderLocalState;
+      const fwdX = Math.sin(s.yaw);
+      const fwdZ = Math.cos(s.yaw);
+      const absSpd = Math.abs(s.speed);
+
+      if (s.isNitro) {
+        const exhaustBack = 2.4 * CAR_SCALE;
+        renderer.particles.emitNitroTrail(
+          s.x - fwdX * exhaustBack,
+          s.z - fwdZ * exhaustBack,
+          -fwdX,
+          -fwdZ,
+          s.y
         );
       }
 
-      accumulator -= FIXED_DT;
-      physicsStepCount++;
-      simTimeMs += FIXED_DT_MS;
-
-      if (physicsStepCount % PHYSICS_STEPS_PER_SEND === 0) {
-        shouldSendState = true;
+      if (activeTheme.isRainy && absSpd > 14) {
+        const sprayBack = 2.2 * CAR_SCALE;
+        renderer.particles.emitRainSpray(
+          s.x - fwdX * sprayBack,
+          s.z - fwdZ * sprayBack,
+          -fwdX,
+          -fwdZ,
+          absSpd,
+          s.y,
+          activeTheme.isNight
+        );
       }
-    }
 
-    // Keep monotonic simulation clock gently locked to wall clock (survives tab backgrounding)
-    const clockDrift = performance.now() - simTimeMs;
-    if (Math.abs(clockDrift) > 250) {
-      simTimeMs = performance.now();
-    } else {
-      simTimeMs += clockDrift * 0.02;
-    }
-
-    // Transmit ONE clean 72-byte binary packet per frame with exact latest physics state & uniform simTimeMs
-    if (shouldSendState) {
-      copyKinematics(sendPayloadScratch, physics.state);
-      sendPayloadScratch.lap = physics.lap;
-      sendPayloadScratch.checkpoint = physics.checkpoint;
-      sendPayloadScratch.totalProgress = physics.totalProgress;
-      sendPayloadScratch.finished = physics.finished;
-      sendPayloadScratch.finishTimeMs = physics.finishTimeMs;
-      lan.sendState(sendPayloadScratch, simTimeMs);
-    }
-
-    // Compute exact sub-frame interpolated local car pose for buttery-smooth 60-240 Hz rendering!
-    const alpha = Math.max(0, Math.min(1, accumulator / FIXED_DT));
-    interpolateLocalRenderState(alpha);
-
-    // Emit electric ERS boost plasma trail, wet-track rooster-tail water spray, & off-track gravel dust!
-    const s = renderLocalState;
-    const fwdX = Math.sin(s.yaw);
-    const fwdZ = Math.cos(s.yaw);
-    const absSpd = Math.abs(s.speed);
-
-    if (s.isNitro) {
-      const exhaustBack = 2.4 * CAR_SCALE;
-      renderer.particles.emitNitroTrail(
-        s.x - fwdX * exhaustBack,
-        s.z - fwdZ * exhaustBack,
-        -fwdX,
-        -fwdZ,
-        s.y
-      );
-    }
-
-    if (activeTheme.isRainy && absSpd > 14) {
-      const sprayBack = 2.2 * CAR_SCALE;
-      renderer.particles.emitRainSpray(
-        s.x - fwdX * sprayBack,
-        s.z - fwdZ * sprayBack,
-        -fwdX,
-        -fwdZ,
-        absSpd,
-        s.y,
-        activeTheme.isNight
-      );
-    }
-
-    if (s.isOffTrack && absSpd > 8 && activeTrack.environment.runoffSurface !== 'asphalt-runoff') {
-      const dustBack = 2.1 * CAR_SCALE;
-      renderer.particles.emitGravelDust(
-        s.x - fwdX * dustBack,
-        s.z - fwdZ * dustBack,
-        -fwdX,
-        -fwdZ,
-        s.y
-      );
+      if (s.isOffTrack && absSpd > 8 && activeTrack.environment.runoffSurface !== 'asphalt-runoff') {
+        const dustBack = 2.1 * CAR_SCALE;
+        renderer.particles.emitGravelDust(
+          s.x - fwdX * dustBack,
+          s.z - fwdZ * dustBack,
+          -fwdX,
+          -fwdZ,
+          s.y
+        );
+      }
     }
 
     const spectated = resolveSpectatedCar(remoteCars);
     sound.updateEngine(
-      spectated ? spectated.speed : s.speed,
-      spectated ? spectated.isNitro : s.isNitro,
-      phase === 'racing'
+      spectated ? spectated.speed : (localIsSpectator ? 0 : renderLocalState.speed),
+      spectated ? spectated.isNitro : (localIsSpectator ? false : renderLocalState.isNitro),
+      phase === 'racing' && (!localIsSpectator || spectated !== null)
     );
     sound.updateRainAmbience(activeTheme.rainIntensity, true);
 
@@ -940,7 +981,7 @@ function gameLoop(nowMs: number): void {
 
   // Sync 3D Car Meshes (Local + Remotes) with zero-allocation states
   activeIds.clear();
-  if (myId) {
+  if (myId && (!localIsSpectator || phase === 'lobby')) {
     activeIds.add(myId);
     let localState: CarKinematics;
     if (phase === 'lobby') {
@@ -997,11 +1038,15 @@ function gameLoop(nowMs: number): void {
   const cameraTarget =
     phase === 'lobby'
       ? null
-      : (spectatedForCam ?? renderLocalState);
+      : localIsSpectator
+        ? spectatedForCam
+        : (spectatedForCam ?? renderLocalState);
   const cameraTargetId =
     phase === 'lobby'
       ? null
-      : (spectatedForCam?.id ?? myId);
+      : localIsSpectator
+        ? (spectatedForCam?.id ?? null)
+        : (spectatedForCam?.id ?? myId);
 
   renderer.renderFrame(
     rawDt,

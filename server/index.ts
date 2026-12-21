@@ -11,6 +11,7 @@ import {
   CAR_FLAG_NITRO,
   CAR_FLAG_OFFTRACK,
   CAR_FLAG_SCRAPING,
+  MAX_RACERS,
   NET_TICK_RATE_HZ,
   PROTOCOL_VERSION,
   type ClientToServerMessage,
@@ -272,11 +273,30 @@ function getPlayersArray(): PlayerState[] {
   return Array.from(players.values());
 }
 
+function getRacersArray(): PlayerState[] {
+  return getPlayersArray().filter((p) => !p.isSpectator);
+}
+
+function promoteSpectatorsIfSlotOpen(): void {
+  if (phase !== 'lobby') return;
+  let racerCount = getRacersArray().length;
+  if (racerCount >= MAX_RACERS) return;
+  for (const p of players.values()) {
+    if (p.isSpectator && racerCount < MAX_RACERS) {
+      p.isSpectator = false;
+      p.ready = false;
+      racerCount++;
+    }
+  }
+}
+
 function ensureHostExists(): void {
-  const humans = getPlayersArray().filter((p) => !p.isBot);
-  if (humans.length === 0) return;
-  if (!humans.some((p) => p.isHost)) {
-    humans[0].isHost = true;
+  const humanRacers = getPlayersArray().filter((p) => !p.isBot && !p.isSpectator);
+  const allHumans = getPlayersArray().filter((p) => !p.isBot);
+  if (allHumans.length === 0) return;
+  if (!allHumans.some((p) => p.isHost)) {
+    const nextHost = humanRacers[0] ?? allHumans[0];
+    nextHost.isHost = true;
   }
 }
 
@@ -284,6 +304,20 @@ function assignStartingGrid(): void {
   const track = getTrackData(config.trackId, config.theme);
   let idx = 0;
   for (const p of players.values()) {
+    if (p.isSpectator) {
+      p.gridIndex = -1;
+      p.vx = 0;
+      p.vz = 0;
+      p.omega = 0;
+      p.speed = 0;
+      p.lap = 1;
+      p.checkpoint = 0;
+      p.totalProgress = 0;
+      p.finished = false;
+      p.finishTimeMs = null;
+      p.rank = 0;
+      continue;
+    }
     const slot = track.startingGrid[idx % track.startingGrid.length];
     p.gridIndex = idx;
     p.x = slot.x;
@@ -342,7 +376,7 @@ function broadcastLobby(): void {
 }
 
 function updateRankings(): void {
-  const list = getPlayersArray();
+  const list = getRacersArray();
   list.sort((a, b) => {
     if (a.finished && b.finished) {
       return (a.finishTimeMs ?? Infinity) - (b.finishTimeMs ?? Infinity);
@@ -354,6 +388,9 @@ function updateRankings(): void {
   list.forEach((p, idx) => {
     p.rank = idx + 1;
   });
+  for (const p of players.values()) {
+    if (p.isSpectator) p.rank = 0;
+  }
 }
 
 function startRaceSequence(): void {
@@ -390,6 +427,7 @@ function returnToLobby(): void {
   for (const p of players.values()) {
     if (!p.isBot) p.ready = false;
   }
+  promoteSpectatorsIfSlotOpen();
   assignStartingGrid();
   broadcastLobby();
 }
@@ -713,9 +751,11 @@ wss.on('connection', (ws, req) => {
 
   const playerId = `p${nextId++}`;
   const netId = allocNetId();
+  const currentRacers = getRacersArray();
+  const isSpectator = currentRacers.length >= MAX_RACERS;
   const defaultColor = CAR_COLORS[players.size % CAR_COLORS.length].hex;
   const track = getTrackData(config.trackId, config.theme);
-  const slot = track.startingGrid[players.size % track.startingGrid.length];
+  const slot = track.startingGrid[currentRacers.length % track.startingGrid.length];
   const isFirstHuman = getPlayersArray().filter((p) => !p.isBot).length === 0;
 
   const newPlayer: PlayerState = {
@@ -725,8 +765,9 @@ wss.on('connection', (ws, req) => {
     color: defaultColor,
     isHost: isFirstHuman,
     isBot: false,
+    isSpectator,
     ready: false,
-    gridIndex: players.size,
+    gridIndex: isSpectator ? -1 : currentRacers.length,
     x: slot.x,
     y: slot.y,
     z: slot.z,
@@ -755,7 +796,7 @@ wss.on('connection', (ws, req) => {
     totalProgress: 0,
     finished: false,
     finishTimeMs: null,
-    rank: players.size + 1,
+    rank: isSpectator ? 0 : currentRacers.length + 1,
   };
 
   players.set(playerId, newPlayer);
@@ -778,7 +819,7 @@ wss.on('connection', (ws, req) => {
 
     // Ultra-fast zero-JSON binary hot path for 60 Hz client kinematic state updates + INSTANT LAN relay!
     if (isBinary) {
-      if (phase !== 'racing' && phase !== 'finished') return;
+      if (player.isSpectator || (phase !== 'racing' && phase !== 'finished')) return;
       const buf = Buffer.isBuffer(data)
         ? data
         : Array.isArray(data)
@@ -831,6 +872,7 @@ wss.on('connection', (ws, req) => {
         break;
       }
       case 'set_ready': {
+        if (player.isSpectator) return;
         player.ready = Boolean(msg.ready);
         broadcastLobby();
         break;
@@ -854,11 +896,12 @@ wss.on('connection', (ws, req) => {
       }
       case 'add_bot': {
         if (!player.isHost || phase !== 'lobby') return;
-        if (players.size >= 8) return;
+        const racerCount = getRacersArray().length;
+        if (racerCount >= MAX_RACERS) return;
         const botId = `bot${++botCounter}`;
         const botName = BOT_NAMES[(botCounter - 1) % BOT_NAMES.length];
-        const botColor = CAR_COLORS[(players.size + 2) % CAR_COLORS.length].hex;
-        const slotB = getTrackData(config.trackId, config.theme).startingGrid[players.size % 8];
+        const botColor = CAR_COLORS[(racerCount + 2) % CAR_COLORS.length].hex;
+        const slotB = getTrackData(config.trackId, config.theme).startingGrid[racerCount % MAX_RACERS];
 
         players.set(botId, {
           id: botId,
@@ -867,8 +910,9 @@ wss.on('connection', (ws, req) => {
           color: botColor,
           isHost: false,
           isBot: true,
+          isSpectator: false,
           ready: true,
-          gridIndex: players.size,
+          gridIndex: racerCount,
           x: slotB.x,
           y: slotB.y,
           z: slotB.z,
@@ -922,6 +966,7 @@ wss.on('connection', (ws, req) => {
         botStates.delete(lastBot.id);
         playerSeq.delete(lastBot.id);
         playerSampleTimeMs.delete(lastBot.id);
+        promoteSpectatorsIfSlotOpen();
         assignStartingGrid();
         broadcastLobby();
         break;
@@ -949,7 +994,7 @@ wss.on('connection', (ws, req) => {
         break;
       }
       case 'state_update': {
-        if (phase !== 'racing' && phase !== 'finished') return;
+        if (player.isSpectator || (phase !== 'racing' && phase !== 'finished')) return;
         const s = (msg as { s?: unknown; state?: Partial<PlayerState> }).s;
         if (Array.isArray(s) && s.length >= 19) {
           const sampleTime = s[1] as number;
@@ -1015,14 +1060,15 @@ wss.on('connection', (ws, req) => {
         break;
       }
       case 'collision_impact': {
+        if (player.isSpectator) return;
         broadcast({ type: 'collision_spark', event: msg.event }, playerId, true);
         break;
       }
       case 'car_impulse': {
-        if (phase !== 'racing') return;
+        if (player.isSpectator || phase !== 'racing') return;
         const ev = msg.event;
         const target = players.get(ev.targetId);
-        if (!target) return;
+        if (!target || target.isSpectator) return;
 
         const clampV = (v: number) => Math.max(-42, Math.min(42, v));
         const safeEv = {
@@ -1085,6 +1131,10 @@ wss.on('connection', (ws, req) => {
       }
       returnToLobby();
     } else {
+      promoteSpectatorsIfSlotOpen();
+      if (phase === 'lobby') {
+        assignStartingGrid();
+      }
       broadcastLobby();
     }
   });
@@ -1109,7 +1159,7 @@ function runServerTick(): void {
 
       // Only end the whole race automatically once EVERY racer (humans + bots) has finished!
       if (phase === 'racing') {
-        const allRacers = getPlayersArray();
+        const allRacers = getRacersArray();
         if (allRacers.length > 0 && allRacers.every((p) => p.finished)) {
           phase = 'finished';
           broadcastLobby();
@@ -1118,10 +1168,11 @@ function runServerTick(): void {
     }
 
     const fallbackSampleMs = perfNow;
-    const count = Math.min(MAX_BIN_PLAYERS, players.size);
+    const activeRacers = getRacersArray();
+    const count = Math.min(MAX_BIN_PLAYERS, activeRacers.length);
     writeSnapshotHeader(snapshotView, phase, countdownValue, count, elapsedMs, now);
     let idx = 0;
-    for (const p of players.values()) {
+    for (const p of activeRacers) {
       if (idx >= count) break;
       relayRecScratch.netId = p.netId ?? 0;
       relayRecScratch.seq = playerSeq.get(p.id) ?? 0;
