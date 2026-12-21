@@ -1,4 +1,4 @@
-# VibeCodingNFS — LAN Çok Oyunculu 3D Araba Yarışı
+# SpeedForNeed — LAN Çok Oyunculu 3D Araba Yarışı
 
 Bilgisayar Grafiği dersi için **TypeScript + Three.js (WebGL2) + Özel GLSL Shader'lar + Node.js WebSocket** ile sıfırdan geliştirilmiş çok oyunculu 3D araba yarışı oyunu.
 

@@ -690,7 +690,7 @@ const httpServer = http.createServer((req, res) => {
   }
 
   res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('VibeCodingNFS LAN Racing Server Active');
+  res.end('SpeedForNeed LAN Racing Server Active');
 });
 
 // Disable Nagle's algorithm & enable TCP keepalive on all incoming sockets (zero Wi-Fi stall!)
@@ -1174,7 +1174,7 @@ setInterval(() => {
 
 httpServer.listen(SERVER_PORT, '0.0.0.0', () => {
   console.log('\n======================================================');
-  console.log('  VibeCodingNFS — LAN Çok Oyunculu Yarış Sunucusu');
+  console.log('  SpeedForNeed — LAN Çok Oyunculu Yarış Sunucusu');
   console.log('======================================================');
   if (SERVE_DIST) {
     console.log(`  Mod            : DOĞRUDAN LAN SUNUCUSU (Sıfır Proxy, TCP_NODELAY, ${TICK_RATE_HZ} Hz)`);
